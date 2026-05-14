@@ -39,3 +39,9 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# GitHub 公開用：アプリの clone・ビルドに不要な開発用ファイル（ローカルでは残す）
+CLAUDE.md
+AGENTS.md
+dashboard-ui.md
+dashboard.png

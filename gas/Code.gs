@@ -1,0 +1,828 @@
+// 【設定手順】
+// 1. Googleドライブで対象スプレッドシートを開く
+// 2. URLから SPREADSHEET_ID をコピー
+//    例: https://docs.google.com/spreadsheets/d/★ここ★/edit
+// 3. GASエディタ「プロジェクトの設定」→スクリプトプロパティに追加:
+//    SPREADSHEET_ID = コピーしたID
+//    GAS_SECRET     = 任意の文字列（英数字推奨）
+// 4. setup()を手動実行
+// 5. デプロイ → 新しいデプロイ → Webアプリ
+//    実行者: 自分 / アクセス: 全員
+
+// --- 定数 ---
+const SHEET_ROUTINE     = "固定ルーティン";
+const SHEET_HISTORY     = "実行履歴";
+const SHEET_SCHEDULE    = "週間予定";
+const SHEET_EVENT       = "月の行事";
+const SHEET_MEMBER      = "メンバー";
+const SHEET_MEMBER_TIME = "個別目安時間";
+const SHEET_SCHEDULE_HIDDEN = "週間予定の非表示";
+const SECRET = PropertiesService.getScriptProperties().getProperty("GAS_SECRET");
+
+// 週間予定・非表示シートの日付セルを YYYY-MM-DD に統一
+function scheduleCellToYmd(val) {
+  if (val === "" || val == null) return "";
+  if (val instanceof Date) {
+    var y = val.getFullYear();
+    var m = String(val.getMonth() + 1).padStart(2, "0");
+    var d = String(val.getDate()).padStart(2, "0");
+    return y + "-" + m + "-" + d;
+  }
+  var s = String(val).trim();
+  if (s.indexOf("T") >= 0) s = s.split("T")[0];
+  if (s.indexOf(" ") >= 0) s = s.split(" ")[0];
+  return s;
+}
+
+// 月の行事シートの日付列（Date は getFullYear 等だとスクリプト TZ で暦日がずれるため JST で統一）
+function eventDateCellToYmd(val) {
+  if (val === "" || val == null) return "";
+  if (val instanceof Date) {
+    return Utilities.formatDate(val, "Asia/Tokyo", "yyyy-MM-dd");
+  }
+  var s = String(val).trim();
+  if (s.indexOf("T") >= 0) return s.split("T")[0].substring(0, 10);
+  if (s.indexOf(" ") >= 0) s = s.split(" ")[0];
+  return s;
+}
+
+// 月の行事用：その日だけ週間予定を隠す行を追加するシート（初回書き込み時に自動作成）
+function ensureScheduleHiddenSheet(ss) {
+  var sh = ss.getSheetByName(SHEET_SCHEDULE_HIDDEN);
+  if (!sh) {
+    sh = ss.insertSheet(SHEET_SCHEDULE_HIDDEN);
+    sh.appendRow(["ID", "日付", "予定ID"]);
+  }
+  return sh;
+}
+
+// 時刻のみのセルは Date として読まれるため HH:mm に統一（String(Date) は分かりにくい）
+function cellTimeToHhMm(val) {
+  if (val === "" || val == null) return "";
+  if (val instanceof Date) {
+    const h = val.getHours().toString().padStart(2, "0");
+    const m = val.getMinutes().toString().padStart(2, "0");
+    return h + ":" + m;
+  }
+  return String(val);
+}
+
+// 対象メンバーID列（カンマ区切り）→ 配列（空＝全員表示）
+function parseAssignedMemberIdsCell(val) {
+  if (val === "" || val == null) return [];
+  return String(val).split(/[,，\s]+/).map(function(x) { return x.trim(); }).filter(Boolean);
+}
+
+// リクエスト body の assignedMemberIds をシート用の1セル文字列へ
+function formatAssignedMemberIdsForSheet(body) {
+  if (!body || body.assignedMemberIds == null) return "";
+  if (Array.isArray(body.assignedMemberIds)) {
+    return body.assignedMemberIds.filter(Boolean).map(String).join(",");
+  }
+  return String(body.assignedMemberIds || "");
+}
+
+// 表示区分（日本語・スプレッドシートと同一）
+function normalizeAudienceCell(val) {
+  var s = String(val || "").trim();
+  if (s === "子ども共通" || s === "大人共通" || s === "個別" || s === "家族全員") return s;
+  return "家族全員";
+}
+
+function formatAudienceForSheet(body) {
+  if (!body || body.audience == null || body.audience === "") return "子ども共通";
+  return normalizeAudienceCell(body.audience);
+}
+
+// 旧6列シート: 区分列なしのときは子ども共通（初期タスクは子ども向け）
+function parseAudienceFromRow(row) {
+  var cell = row[6];
+  if (cell !== "" && cell != null && String(cell).trim() !== "") {
+    return normalizeAudienceCell(cell);
+  }
+  return "子ども共通";
+}
+
+// --- 通番採番関数 ---
+// prefix: "Sc" / "Ev" / "Mb" / "Hi" / "Rt" / "Mt"
+function generateId(prefix, sheet) {
+  // lastRow = 現在の最終行（ヘッダー含む）→ 次のデータ通番に使う
+  const count = sheet.getLastRow();
+  const num = String(count).padStart(5, "0");
+  return prefix + "-" + num;
+}
+
+// --- 初回セットアップ（手動実行） ---
+function setup() {
+  const ss = getSpreadsheet(); // プロパティのIDで既存Spreadsheetを開く
+  initSheets(ss);
+  Logger.log("完了: " + ss.getUrl());
+}
+
+// --- シート初期化＋初期データ投入 ---
+function initSheets(ss) {
+  // デフォルトシートをリネームして固定ルーティンに使う
+  const defaultSheet = ss.getSheets()[0];
+  defaultSheet.setName(SHEET_ROUTINE);
+  setupRoutineSheet(defaultSheet);
+
+  // 残り4シートを追加
+  setupHistorySheet(ss.insertSheet(SHEET_HISTORY));
+  setupScheduleSheet(ss.insertSheet(SHEET_SCHEDULE));
+  setupEventSheet(ss.insertSheet(SHEET_EVENT));
+  setupMemberTimeSheet(ss.insertSheet(SHEET_MEMBER_TIME));
+}
+
+function setupRoutineSheet(sheet) {
+  sheet.appendRow(["ID", "カテゴリ", "タスク名", "表示順", "目安時間", "対象メンバーID", "表示区分"]);
+
+  const rows = [
+    ["routine-朝-1",   "朝", "着替える",                     1, "7:00", "", "子ども共通"],
+    ["routine-朝-2",   "朝", "着替えをたたむ",               2, "7:05", "", "子ども共通"],
+    ["routine-朝-3",   "朝", "片付ける",                     3, "7:10", "", "子ども共通"],
+    ["routine-朝-4",   "朝", "ご飯を食べる",                 4, "7:20", "", "子ども共通"],
+    ["routine-朝-5",   "朝", "歯みがき・顔を洗う・髪を整える", 5, "7:40", "", "子ども共通"],
+    ["routine-朝-6",   "朝", "登校準備・忘れ物確認",         6, "7:50", "", "子ども共通"],
+    ["routine-朝-7",   "朝", "朝学習",                       7, "8:00", "", "子ども共通"],
+    ["routine-朝-8",   "朝", "洗濯物を片付ける",             8, "8:15", "", "子ども共通"],
+    ["routine-朝-9",   "朝", "机まわりの整理整頓",           9, "8:20", "", "子ども共通"],
+    ["routine-帰宅後-1",  "帰宅後", "手洗い・うがい",                        1, "16:00", "", "子ども共通"],
+    ["routine-帰宅後-2",  "帰宅後", "連絡帳・プリントを出す",                2, "16:10", "", "子ども共通"],
+    ["routine-帰宅後-3",  "帰宅後", "時間割を確認する",                      3, "16:20", "", "子ども共通"],
+    ["routine-帰宅後-4",  "帰宅後", "荷物を棚に納める",                      4, "16:30", "", "子ども共通"],
+    ["routine-帰宅後-5",  "帰宅後", "宿題",                                  5, "16:40", "", "子ども共通"],
+    ["routine-帰宅後-6",  "帰宅後", "家庭学習",                              6, "17:00", "", "子ども共通"],
+    ["routine-帰宅後-7",  "帰宅後", "机まわりの整理整頓",                    7, "17:30", "", "子ども共通"],
+    ["routine-帰宅後-8",  "帰宅後", "お風呂",                                8, "18:00", "", "子ども共通"],
+    ["routine-帰宅後-9",  "帰宅後", "ご飯を食べる",                          9, "19:00", "", "子ども共通"],
+    ["routine-帰宅後-10", "帰宅後", "歯磨き",                               10, "20:00", "", "子ども共通"],
+    ["routine-帰宅後-11", "帰宅後", "片付け",                               11, "20:10", "", "子ども共通"],
+    ["routine-帰宅後-12", "帰宅後", "翌日の準備・確認",                     12, "20:20", "", "子ども共通"],
+    ["routine-帰宅後-13", "帰宅後", "トイレ",                               13, "20:30", "", "子ども共通"],
+    ["routine-帰宅後-14", "帰宅後", "就寝",                                 14, "21:00", "", "子ども共通"],
+  ];
+  rows.forEach(function(row) { sheet.appendRow(row); });
+}
+
+function setupHistorySheet(sheet) {
+  sheet.appendRow(["日付", "ルーティンID", "完了", "メンバーID"]);
+}
+
+// 実行履歴の日付セル（Date / 文字列）を YYYY-MM-DD に統一
+function historyDateToYmd(val) {
+  if (val === "" || val == null) return "";
+  if (val instanceof Date) {
+    var y = val.getFullYear();
+    var m = String(val.getMonth() + 1).padStart(2, "0");
+    var d = String(val.getDate()).padStart(2, "0");
+    return y + "-" + m + "-" + d;
+  }
+  var s = String(val).trim();
+  if (s.indexOf("T") >= 0) s = s.split("T")[0];
+  if (s.indexOf(" ") >= 0) s = s.split(" ")[0];
+  return s;
+}
+
+// 完了セル（真偽・文字列）を真偽に統一
+function normalizeHistoryCompleted(val) {
+  if (val === true) return true;
+  if (val === false || val === "" || val == null) return false;
+  var s = String(val).trim().toUpperCase();
+  return s === "TRUE" || s === "1" || s === "YES" || s === "完了" || s === "はい";
+}
+
+function setupScheduleSheet(sheet) {
+  sheet.appendRow(["ID", "種別", "曜日", "日付", "タスク名", "開始時間", "終了時間", "メモ"]);
+}
+
+function setupEventSheet(sheet) {
+  sheet.appendRow(["ID", "日付", "種類", "タイトル", "メモ", "メンバー", "開始時間"]);
+}
+
+function setupMemberTimeSheet(sheet) {
+  sheet.appendRow(["ID", "メンバーID", "ルーティンID", "目安時間"]);
+}
+
+// 旧データ「歯みがき・片付け・翌日の準備・確認」を3タスクへ移行（既存シート向け）
+function migrateLegacyNightRoutineSplit(sheet) {
+  var OLD_NAME = "歯みがき・片付け・翌日の準備・確認";
+  var NEW_NAMES = ["歯磨き", "片付け", "翌日の準備・確認"];
+
+  var rows = sheet.getDataRange().getValues();
+  if (rows.length <= 1) return;
+
+  var oldIndex = -1;
+  var hasAnyNew = false;
+  for (var i = 1; i < rows.length; i++) {
+    var category = String(rows[i][1] || "");
+    var taskName = String(rows[i][2] || "");
+    if (category !== "帰宅後") continue;
+    if (taskName === OLD_NAME) oldIndex = i;
+    if (NEW_NAMES.indexOf(taskName) >= 0) hasAnyNew = true;
+  }
+  // 旧タスクが存在しない、または既に新タスクがある場合は何もしない
+  if (oldIndex < 0 || hasAnyNew) return;
+
+  var oldRow = rows[oldIndex];
+  var baseOrder = Number(oldRow[3]) || 10;
+  var assignedMemberIds = oldRow[5] != null ? oldRow[5] : "";
+  var audience = oldRow[6] != null && String(oldRow[6]).trim() !== "" ? oldRow[6] : "子ども共通";
+
+  // 既存の帰宅後タスク（旧タスクより後ろ）を2つ後ろへずらす
+  for (var r = 1; r < rows.length; r++) {
+    var rowCategory = String(rows[r][1] || "");
+    if (rowCategory !== "帰宅後") continue;
+    var orderVal = Number(rows[r][3]) || 0;
+    if (orderVal > baseOrder) {
+      sheet.getRange(r + 1, 4).setValue(orderVal + 2);
+    }
+  }
+
+  // 旧タスク行を「歯磨き」に変更（IDは引き継ぐ）
+  sheet.getRange(oldIndex + 1, 3).setValue("歯磨き");
+  sheet.getRange(oldIndex + 1, 4).setValue(baseOrder);
+  sheet.getRange(oldIndex + 1, 5).setValue("20:00");
+
+  // 残り2タスクを追加
+  var id1 = generateId("Rt", sheet);
+  sheet.appendRow([id1, "帰宅後", "片付け", baseOrder + 1, "20:10", assignedMemberIds, audience]);
+  var id2 = generateId("Rt", sheet);
+  sheet.appendRow([id2, "帰宅後", "翌日の準備・確認", baseOrder + 2, "20:20", assignedMemberIds, audience]);
+}
+
+// --- GETリクエスト処理 ---
+function doGet(e) {
+  if (!checkSecret(e.parameter.secret)) {
+    return jsonResponse({ error: "unauthorized" });
+  }
+
+  const action = e.parameter.action;
+
+  if (action === "getRoutines") {
+    const sheet = getSpreadsheet().getSheetByName(SHEET_ROUTINE);
+    migrateLegacyNightRoutineSplit(sheet);
+    const rows  = sheet.getDataRange().getValues();
+    // ヘッダー行を除いてオブジェクト変換
+    // estimatedTimeはSpreadsheetが日付型で読む場合があるため文字列に変換
+    const data = rows.slice(1).map(function(row) {
+      return {
+        id: String(row[0]),
+        category: String(row[1]),
+        taskName: String(row[2]),
+        order: Number(row[3]),
+        estimatedTime: cellTimeToHhMm(row[4]),
+        assignedMemberIds: parseAssignedMemberIdsCell(row[5]),
+        audience: parseAudienceFromRow(row)
+      };
+    });
+    return jsonResponse(data);
+  }
+
+  if (action === "getHistory") {
+    const date     = e.parameter.date;     // "YYYY-MM-DD"
+    const memberId = e.parameter.memberId; // オプション: メンバーIDでフィルタ
+    const sheet    = getSpreadsheet().getSheetByName(SHEET_HISTORY);
+    const rows     = sheet.getDataRange().getValues();
+    const data     = rows.slice(1)
+      .filter(function(r) {
+        if (historyDateToYmd(r[0]) !== date) return false;
+        // メンバーID指定時: 行のメンバーIDが空（旧3列データ）は全員に照合、値がある行は一致のみ
+        if (memberId && memberId !== "") {
+          var rowM = r[3] != null && r[3] !== "" ? String(r[3]).trim() : "";
+          if (rowM !== "" && rowM !== memberId) return false;
+        }
+        return true;
+      })
+      .map(function(r) {
+        return {
+          date:      historyDateToYmd(r[0]),
+          routineId: String(r[1]),
+          completed: normalizeHistoryCompleted(r[2]),
+          memberId:  r[3] != null && r[3] !== "" ? String(r[3]).trim() : ""
+        };
+      });
+    return jsonResponse(data);
+  }
+
+  if (action === "getSchedule") {
+    const sheet = getSpreadsheet().getSheetByName(SHEET_SCHEDULE);
+    const rows  = sheet.getDataRange().getValues();
+    // 日付・時刻列はSpreadsheetがDate型で読む場合があるため文字列に変換
+    const data = rows.slice(1).map(function(row) {
+      function toTimeStr(val) {
+        if (!val || val === "") return "";
+        if (val instanceof Date) {
+          const h = val.getHours().toString().padStart(2, "0");
+          const m = val.getMinutes().toString().padStart(2, "0");
+          return h + ":" + m;
+        }
+        return String(val);
+      }
+      function toDateStr(val) {
+        if (!val || val === "") return "";
+        if (val instanceof Date) {
+          const y = val.getFullYear();
+          const m = String(val.getMonth() + 1).padStart(2, "0");
+          const d = String(val.getDate()).padStart(2, "0");
+          return y + "-" + m + "-" + d;
+        }
+        return String(val);
+      }
+      return {
+        id:         String(row[0]),
+        repeatType: String(row[1]),
+        dayOfWeek:  String(row[2]),
+        date:       toDateStr(row[3]),
+        taskName:   String(row[4]),
+        startTime:  toTimeStr(row[5]),
+        endTime:    toTimeStr(row[6]),
+        memo:       String(row[7]) || "",
+        person:     String(row[8]) || ""
+      };
+    });
+    return jsonResponse(data);
+  }
+
+  if (action === "getEvents") {
+    const month = e.parameter.month; // "YYYY-MM"
+    const sheet = getSpreadsheet().getSheetByName(SHEET_EVENT);
+    const rows  = sheet.getDataRange().getValues();
+    const data = rows.slice(1)
+      .filter(function(row) {
+        if (!row[0] || row[0] === "") return false;
+        const dateStr = eventDateCellToYmd(row[1]);
+        if (!month) return true;
+        return dateStr.indexOf(month) === 0;
+      })
+      .map(function(row) {
+        const dateStr = eventDateCellToYmd(row[1]);
+        return {
+          id:     String(row[0]),
+          date:   dateStr,
+          type:   String(row[2]),
+          title:  String(row[3]),
+          memo:   String(row[4]) || "",
+          person: String(row[5]) || "",
+          startTime: cellTimeToHhMm(row[6])
+        };
+      });
+    return jsonResponse(data);
+  }
+
+  if (action === "getMembers") {
+    const sheet = getSpreadsheet().getSheetByName(SHEET_MEMBER);
+    const rows  = sheet.getDataRange().getValues();
+    const data  = rows.slice(1).map(function(row) {
+      return {
+        id:    String(row[0]),
+        name:  String(row[1]),
+        color: String(row[2]),
+        order: Number(row[3]),
+        role:  String(row[4]) || "child"
+      };
+    });
+    return jsonResponse(data);
+  }
+
+  if (action === "getScheduleHidden") {
+    const month = e.parameter.month || "";
+    const ss = getSpreadsheet();
+    var sheet = ss.getSheetByName(SHEET_SCHEDULE_HIDDEN);
+    if (!sheet) return jsonResponse([]);
+    const rows = sheet.getDataRange().getValues();
+    const data = rows.slice(1)
+      .filter(function(row) {
+        if (!row[0] || row[0] === "") return false;
+        const dateStr = scheduleCellToYmd(row[1]);
+        if (month && month !== "") {
+          return dateStr.indexOf(month) === 0;
+        }
+        return true;
+      })
+      .map(function(row) {
+        return {
+          id: String(row[0]),
+          date: scheduleCellToYmd(row[1]),
+          scheduleId: String(row[2])
+        };
+      });
+    return jsonResponse(data);
+  }
+
+  if (action === "getMemberTimes") {
+    const sheet    = getSpreadsheet().getSheetByName(SHEET_MEMBER_TIME);
+    const rows     = sheet.getDataRange().getValues();
+    const memberId = e.parameter.memberId || "";
+    const data     = rows.slice(1)
+      .filter(function(r) {
+        if (memberId && String(r[1]) !== memberId) return false;
+        return true;
+      })
+      .map(function(r) {
+        return {
+          id:            String(r[0]),
+          memberId:      String(r[1]),
+          routineId:     String(r[2]),
+          estimatedTime: cellTimeToHhMm(r[3])
+        };
+      });
+    return jsonResponse(data);
+  }
+
+  return jsonResponse({ error: "unknown action" });
+}
+
+// 実行履歴の更新対象行（1始まり行番号）。メンバー一致を優先し、なければ旧データ（メンバーID空）
+function findHistoryRowIndex(rows, targetDate, targetRid, memberId) {
+  var mi = memberId ? String(memberId).trim() : "";
+  var i;
+  if (mi !== "") {
+    for (i = 1; i < rows.length; i++) {
+      if (historyDateToYmd(rows[i][0]) !== targetDate) continue;
+      if (String(rows[i][1]) !== targetRid) continue;
+      var rowM = rows[i][3] != null && rows[i][3] !== "" ? String(rows[i][3]).trim() : "";
+      if (rowM === mi) return i;
+    }
+    for (i = 1; i < rows.length; i++) {
+      if (historyDateToYmd(rows[i][0]) !== targetDate) continue;
+      if (String(rows[i][1]) !== targetRid) continue;
+      var rowM2 = rows[i][3] != null && rows[i][3] !== "" ? String(rows[i][3]).trim() : "";
+      if (rowM2 === "") return i;
+    }
+  } else {
+    for (i = 1; i < rows.length; i++) {
+      if (historyDateToYmd(rows[i][0]) !== targetDate) continue;
+      if (String(rows[i][1]) !== targetRid) continue;
+      var rowM3 = rows[i][3] != null && rows[i][3] !== "" ? String(rows[i][3]).trim() : "";
+      if (rowM3 === "") return i;
+    }
+  }
+  return -1;
+}
+
+// --- POSTリクエスト処理 ---
+function doPost(e) {
+  const body = JSON.parse(e.postData.contents);
+
+  if (!checkSecret(body.secret)) {
+    return jsonResponse({ error: "unauthorized" });
+  }
+
+  const action = body.action;
+  const ss = getSpreadsheet();
+
+  if (action === "saveHistory") {
+    // 同日+同ルーティンIDで上書き。メンバーID一致を優先し、なければ旧データ（メンバーID空）を更新してD列に移行
+    const sheet    = ss.getSheetByName(SHEET_HISTORY);
+    const rows     = sheet.getDataRange().getValues();
+    const memberId = body.memberId ? String(body.memberId).trim() : "";
+    var targetDate = historyDateToYmd(body.date);
+    var targetRid  = String(body.routineId);
+    var idx = findHistoryRowIndex(rows, targetDate, targetRid, memberId);
+    if (idx >= 0) {
+      var rowM = rows[idx][3] != null && rows[idx][3] !== "" ? String(rows[idx][3]).trim() : "";
+      sheet.getRange(idx + 1, 3).setValue(body.completed);
+      if (rowM === "" && memberId !== "") {
+        sheet.getRange(idx + 1, 4).setValue(memberId);
+      }
+    } else {
+      sheet.appendRow([body.date, body.routineId, body.completed, memberId]);
+    }
+    return jsonResponse({ success: true });
+  }
+
+  if (action === "addSchedule") {
+    const sheet = ss.getSheetByName(SHEET_SCHEDULE);
+    const id    = generateId("Sc", sheet);
+    sheet.appendRow([
+      id,
+      body.repeatType,
+      body.dayOfWeek  || "",
+      body.date       || "",
+      body.taskName,
+      body.startTime,
+      body.endTime    || "",
+      body.memo       || "",
+      body.person     || ""
+    ]);
+    return jsonResponse({ success: true, id: id });
+  }
+
+  if (action === "updateSchedule") {
+    const sheet = ss.getSheetByName(SHEET_SCHEDULE);
+    const rows  = sheet.getDataRange().getValues();
+    for (let i = 1; i < rows.length; i++) {
+      if (rows[i][0] === body.id) {
+        sheet.getRange(i + 1, 1, 1, 9).setValues([[
+          body.id,
+          body.repeatType,
+          body.dayOfWeek  || "",
+          body.date       || "",
+          body.taskName,
+          body.startTime,
+          body.endTime    || "",
+          body.memo       || "",
+          body.person     || ""
+        ]]);
+        return jsonResponse({ success: true });
+      }
+    }
+    return jsonResponse({ error: "not found" });
+  }
+
+  if (action === "addEvent") {
+    const sheet = ss.getSheetByName(SHEET_EVENT);
+    const id    = generateId("Ev", sheet);
+    sheet.appendRow([
+      id,
+      body.date,
+      body.type,
+      body.title,
+      body.memo || "",
+      body.person || "",
+      body.startTime != null && body.startTime !== "" ? cellTimeToHhMm(body.startTime) : ""
+    ]);
+    return jsonResponse({ success: true, id: id });
+  }
+
+  if (action === "updateEvent") {
+    const sheet = ss.getSheetByName(SHEET_EVENT);
+    const rows  = sheet.getDataRange().getValues();
+    for (let i = 1; i < rows.length; i++) {
+      if (rows[i][0] === body.id) {
+        sheet.getRange(i + 1, 1, 1, 7).setValues([[
+          body.id,
+          body.date,
+          body.type,
+          body.title,
+          body.memo || "",
+          body.person || "",
+          body.startTime != null && body.startTime !== "" ? cellTimeToHhMm(body.startTime) : ""
+        ]]);
+        return jsonResponse({ success: true });
+      }
+    }
+    return jsonResponse({ error: "not found" });
+  }
+
+  if (action === "deleteSchedule") {
+    deleteRowById(ss.getSheetByName(SHEET_SCHEDULE), body.id);
+    return jsonResponse({ success: true });
+  }
+
+  if (action === "deleteEvent") {
+    deleteRowById(ss.getSheetByName(SHEET_EVENT), body.id);
+    return jsonResponse({ success: true });
+  }
+
+  if (action === "addMember") {
+    const sheet = ss.getSheetByName(SHEET_MEMBER);
+    const id    = generateId("Mb", sheet);
+    sheet.appendRow([id, body.name, body.color, body.order, body.role || "child"]);
+    return jsonResponse({ success: true });
+  }
+
+  if (action === "updateMember") {
+    const sheet = ss.getSheetByName(SHEET_MEMBER);
+    const rows  = sheet.getDataRange().getValues();
+    for (let i = 1; i < rows.length; i++) {
+      if (rows[i][0] === body.id) {
+        sheet.getRange(i + 1, 1, 1, 5).setValues([[body.id, body.name, body.color, body.order, body.role || "child"]]);
+        return jsonResponse({ success: true });
+      }
+    }
+    return jsonResponse({ error: "not found" });
+  }
+
+  if (action === "deleteMember") {
+    deleteRowById(ss.getSheetByName(SHEET_MEMBER), body.id);
+    return jsonResponse({ success: true });
+  }
+
+  if (action === "addRoutine") {
+    const sheet = ss.getSheetByName(SHEET_ROUTINE);
+    const id    = generateId("Rt", sheet);
+    sheet.appendRow([
+      id,
+      body.category,
+      body.taskName,
+      Number(body.order),
+      body.estimatedTime || "",
+      formatAssignedMemberIdsForSheet(body),
+      formatAudienceForSheet(body)
+    ]);
+    return jsonResponse({ success: true, id: id });
+  }
+
+  if (action === "updateRoutine") {
+    const sheet = ss.getSheetByName(SHEET_ROUTINE);
+    const rows  = sheet.getDataRange().getValues();
+    for (let i = 1; i < rows.length; i++) {
+      // String().trim()で型・空白の差異を吸収してIDを比較
+      if (String(rows[i][0]).trim() === String(body.id).trim()) {
+        sheet.getRange(i + 1, 1, 1, 7).setValues([[
+          body.id,
+          body.category,
+          body.taskName,
+          Number(body.order),
+          body.estimatedTime || "",
+          formatAssignedMemberIdsForSheet(body),
+          formatAudienceForSheet(body)
+        ]]);
+        return jsonResponse({ success: true });
+      }
+    }
+    return jsonResponse({ error: "not found: " + body.id });
+  }
+
+  if (action === "setMemberTime") {
+    const sheet  = ss.getSheetByName(SHEET_MEMBER_TIME);
+    const rows   = sheet.getDataRange().getValues();
+    let updated  = false;
+    for (let i = 1; i < rows.length; i++) {
+      if (String(rows[i][1]) === body.memberId &&
+          String(rows[i][2]) === body.routineId) {
+        sheet.getRange(i + 1, 4).setValue(body.estimatedTime);
+        updated = true;
+        break;
+      }
+    }
+    if (!updated) {
+      const id = generateId("Mt", sheet);
+      sheet.appendRow([id, body.memberId, body.routineId, body.estimatedTime]);
+    }
+    return jsonResponse({ success: true });
+  }
+
+  if (action === "deleteMemberTime") {
+    const sheet = ss.getSheetByName(SHEET_MEMBER_TIME);
+    const rows  = sheet.getDataRange().getValues();
+    for (let i = 1; i < rows.length; i++) {
+      if (String(rows[i][1]) === body.memberId &&
+          String(rows[i][2]) === body.routineId) {
+        sheet.deleteRow(i + 1);
+        return jsonResponse({ success: true });
+      }
+    }
+    return jsonResponse({ error: "not found" });
+  }
+
+  if (action === "addScheduleHidden") {
+    const sheet = ensureScheduleHiddenSheet(ss);
+    const rows = sheet.getDataRange().getValues();
+    const dateStr = scheduleCellToYmd(body.date);
+    const sid = String(body.scheduleId || "").trim();
+    if (!dateStr || !sid) {
+      return jsonResponse({ error: "date and scheduleId required" });
+    }
+    for (let i = 1; i < rows.length; i++) {
+      if (scheduleCellToYmd(rows[i][1]) === dateStr && String(rows[i][2]) === sid) {
+        return jsonResponse({ success: true, id: String(rows[i][0]), duplicate: true });
+      }
+    }
+    const id = generateId("Hd", sheet);
+    sheet.appendRow([id, dateStr, sid]);
+    return jsonResponse({ success: true, id: id });
+  }
+
+  if (action === "deleteScheduleHidden") {
+    const sheet = ss.getSheetByName(SHEET_SCHEDULE_HIDDEN);
+    if (!sheet) return jsonResponse({ error: "not found" });
+    deleteRowById(sheet, body.id);
+    return jsonResponse({ success: true });
+  }
+
+  return jsonResponse({ error: "unknown action" });
+}
+
+// --- 共通: Spreadsheet取得 ---
+function getSpreadsheet() {
+  const id = PropertiesService.getScriptProperties().getProperty("SPREADSHEET_ID");
+  return SpreadsheetApp.openById(id);
+}
+
+// --- 共通: JSONレスポンス生成 ---
+function jsonResponse(data) {
+  return ContentService
+    .createTextOutput(JSON.stringify(data))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+// --- 共通: 認証チェック ---
+function checkSecret(secret) {
+  return SECRET !== null && secret === SECRET;
+}
+
+// --- 共通: IDで行削除 ---
+function deleteRowById(sheet, id) {
+  const rows = sheet.getDataRange().getValues();
+  for (let i = 1; i < rows.length; i++) {
+    if (rows[i][0] === id) {
+      sheet.deleteRow(i + 1);
+      return;
+    }
+  }
+}
+
+// --- 単発予定の自動削除（30日経過分） ---
+// 【初回設定手順】
+// 1. setDailyTrigger()を手動実行
+// 2. GASエディタ左メニュー「トリガー」で確認
+// ※以降は毎日午前3時に自動実行される
+function deleteOldSingleSchedules() {
+  const ss    = getSpreadsheet();
+  const sheet = ss.getSheetByName(SHEET_SCHEDULE);
+  const rows  = sheet.getDataRange().getValues();
+  const now   = new Date();
+
+  // 後ろから削除（行番号ズレ防止）
+  for (let i = rows.length - 1; i >= 1; i--) {
+    const repeatType = String(rows[i][1]);
+    const dateStr    = String(rows[i][3]);
+
+    if (repeatType !== "単発") continue;
+    if (!dateStr || dateStr === "") continue;
+
+    const scheduleDate = new Date(dateStr);
+    const diffDays = (now - scheduleDate) / (1000 * 60 * 60 * 24);
+
+    // 30日以上経過した単発予定を削除
+    if (diffDays >= 30) {
+      sheet.deleteRow(i + 1);
+    }
+  }
+  Logger.log("単発予定の自動削除完了: " + new Date());
+}
+
+// --- 日次トリガー設定（手動実行） ---
+function setDailyTrigger() {
+  // 既存トリガー削除
+  ScriptApp.getProjectTriggers().forEach(function(t) {
+    if (t.getHandlerFunction() === "deleteOldSingleSchedules") {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
+  // 毎日午前3時に実行
+  ScriptApp.newTrigger("deleteOldSingleSchedules")
+    .timeBased()
+    .everyDays(1)
+    .atHour(3)
+    .create();
+  Logger.log("トリガー設定完了");
+}
+
+// --- IDマイグレーション（既存データを新採番形式に一括更新） ---
+// 【実行手順】
+// 1. migrateAllIds() を手動実行
+// 2. 各シートのID列が Rt-00001 / Sc-00001 形式になっているか確認
+function migrateAllIds() {
+  const ss = getSpreadsheet();
+
+  // 固定ルーティン: 旧ID→新IDマッピング作成しながら更新
+  const routineMap = migrateSheetIdsWithMap(
+    ss.getSheetByName(SHEET_ROUTINE), "Rt"
+  );
+
+  // 実行履歴: B列のルーティンIDを新IDに置換
+  migrateHistoryRoutineIds(
+    ss.getSheetByName(SHEET_HISTORY), routineMap
+  );
+
+  // 週間予定・月の行事・メンバー: ID列のみ更新
+  migrateSheetIdsWithMap(ss.getSheetByName(SHEET_SCHEDULE), "Sc");
+  migrateSheetIdsWithMap(ss.getSheetByName(SHEET_EVENT),    "Ev");
+  migrateSheetIdsWithMap(ss.getSheetByName(SHEET_MEMBER),   "Mb");
+
+  Logger.log("全IDマイグレーション完了");
+}
+
+function migrateSheetIdsWithMap(sheet, prefix) {
+  const rows = sheet.getDataRange().getValues();
+  const idMap = {};
+
+  for (let i = 1; i < rows.length; i++) {
+    const oldId = String(rows[i][0]);
+    const newId = prefix + "-" + String(i).padStart(5, "0");
+    idMap[oldId] = newId;
+    sheet.getRange(i + 1, 1).setValue(newId);
+  }
+
+  Logger.log(prefix + ": " + (rows.length - 1) + "件更新");
+  return idMap;
+}
+
+function migrateHistoryRoutineIds(sheet, routineMap) {
+  const rows = sheet.getDataRange().getValues();
+  let count = 0;
+
+  for (let i = 1; i < rows.length; i++) {
+    const oldId = String(rows[i][1]);
+    const newId = routineMap[oldId];
+    if (newId) {
+      sheet.getRange(i + 1, 2).setValue(newId);
+      count++;
+    }
+  }
+
+  Logger.log("実行履歴ルーティンID更新: " + count + "件");
+}
