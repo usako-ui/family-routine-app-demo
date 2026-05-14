@@ -168,19 +168,44 @@ function setupHistorySheet(sheet) {
   sheet.appendRow(["日付", "ルーティンID", "完了", "メンバーID"]);
 }
 
-// 実行履歴の日付セル（Date / 文字列）を YYYY-MM-DD に統一
+// 実行履歴の日付セル（Date / 文字列）を YYYY-MM-DD に統一（暦日は日本時間）
 function historyDateToYmd(val) {
   if (val === "" || val == null) return "";
   if (val instanceof Date) {
-    var y = val.getFullYear();
-    var m = String(val.getMonth() + 1).padStart(2, "0");
-    var d = String(val.getDate()).padStart(2, "0");
-    return y + "-" + m + "-" + d;
+    return Utilities.formatDate(val, "Asia/Tokyo", "yyyy-MM-dd");
   }
   var s = String(val).trim();
   if (s.indexOf("T") >= 0) s = s.split("T")[0];
   if (s.indexOf(" ") >= 0) s = s.split(" ")[0];
   return s;
+}
+
+// YYYY-MM-DD 同士の暦日差（later - earlier）。正午UTC基準でサマータイム境界を避ける
+function calendarDaysBetweenYmd(earlierYmd, laterYmd) {
+  var p1 = String(earlierYmd).split("-");
+  var p2 = String(laterYmd).split("-");
+  if (p1.length !== 3 || p2.length !== 3) return 0;
+  var t1 = Date.UTC(Number(p1[0]), Number(p1[1]) - 1, Number(p1[2]), 12, 0, 0);
+  var t2 = Date.UTC(Number(p2[0]), Number(p2[1]) - 1, Number(p2[2]), 12, 0, 0);
+  return Math.floor((t2 - t1) / (86400000));
+}
+
+// 実行履歴: 今日（JST）の暦日から見て7日より前の行を削除（長期保管しない）
+function pruneExecutionHistoryOlderThanWeek() {
+  var ss = getSpreadsheet();
+  var sheet = ss.getSheetByName(SHEET_HISTORY);
+  if (!sheet) return;
+  var rows = sheet.getDataRange().getValues();
+  if (rows.length <= 1) return;
+  var todayYmd = Utilities.formatDate(new Date(), "Asia/Tokyo", "yyyy-MM-dd");
+  var i;
+  for (i = rows.length - 1; i >= 1; i--) {
+    var rowYmd = historyDateToYmd(rows[i][0]);
+    if (!rowYmd) continue;
+    if (calendarDaysBetweenYmd(rowYmd, todayYmd) >= 7) {
+      sheet.deleteRow(i + 1);
+    }
+  }
 }
 
 // 完了セル（真偽・文字列）を真偽に統一
@@ -281,6 +306,7 @@ function doGet(e) {
   if (action === "getHistory") {
     const date     = e.parameter.date;     // "YYYY-MM-DD"
     const memberId = e.parameter.memberId; // オプション: メンバーIDでフィルタ
+    pruneExecutionHistoryOlderThanWeek();
     const sheet    = getSpreadsheet().getSheetByName(SHEET_HISTORY);
     const rows     = sheet.getDataRange().getValues();
     const data     = rows.slice(1)
@@ -473,6 +499,7 @@ function doPost(e) {
 
   if (action === "saveHistory") {
     // 同日+同ルーティンIDで上書き。メンバーID一致を優先し、なければ旧データ（メンバーID空）を更新してD列に移行
+    pruneExecutionHistoryOlderThanWeek();
     const sheet    = ss.getSheetByName(SHEET_HISTORY);
     const rows     = sheet.getDataRange().getValues();
     const memberId = body.memberId ? String(body.memberId).trim() : "";
@@ -724,34 +751,16 @@ function deleteRowById(sheet, id) {
   }
 }
 
-// --- 単発予定の自動削除（30日経過分） ---
+// --- 日次: 実行履歴の古い行削除のみ ---
+// 週間予定の「単発」は自動削除しない（過去の振り返り用に保持。重くなったらスプレッドシートから手動削除）
 // 【初回設定手順】
 // 1. setDailyTrigger()を手動実行
 // 2. GASエディタ左メニュー「トリガー」で確認
-// ※以降は毎日午前3時に自動実行される
+// ※毎日午前3時に実行（実行履歴は getHistory / saveHistory でも都度削除）
+// ※関数名 deleteOldSingleSchedules は既存トリガー互換のため据え置き
 function deleteOldSingleSchedules() {
-  const ss    = getSpreadsheet();
-  const sheet = ss.getSheetByName(SHEET_SCHEDULE);
-  const rows  = sheet.getDataRange().getValues();
-  const now   = new Date();
-
-  // 後ろから削除（行番号ズレ防止）
-  for (let i = rows.length - 1; i >= 1; i--) {
-    const repeatType = String(rows[i][1]);
-    const dateStr    = String(rows[i][3]);
-
-    if (repeatType !== "単発") continue;
-    if (!dateStr || dateStr === "") continue;
-
-    const scheduleDate = new Date(dateStr);
-    const diffDays = (now - scheduleDate) / (1000 * 60 * 60 * 24);
-
-    // 30日以上経過した単発予定を削除
-    if (diffDays >= 30) {
-      sheet.deleteRow(i + 1);
-    }
-  }
-  Logger.log("単発予定の自動削除完了: " + new Date());
+  pruneExecutionHistoryOlderThanWeek();
+  Logger.log("実行履歴の古い行削除（日次）完了: " + new Date());
 }
 
 // --- 日次トリガー設定（手動実行） ---

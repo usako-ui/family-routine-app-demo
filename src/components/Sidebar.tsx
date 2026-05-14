@@ -28,7 +28,7 @@ export function Sidebar() {
       <div className="px-5 pt-8 pb-6">
         <div className="flex items-center gap-2">
           <Heart className="w-5 h-5 text-pink-300" />
-          <span className="text-white font-medium text-base">Family Routine</span>
+          <span className="text-white font-medium text-base">FamilyRoutine</span>
         </div>
         <p className="text-white/40 text-xs mt-1">家族の毎日をもっと心地よく</p>
       </div>

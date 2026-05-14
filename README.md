@@ -1,4 +1,4 @@
-# Family Routine（家族向けルーティン管理）
+# FamilyRoutine（家族向けルーティン管理）
 
 子どもが毎日のルーティン（朝の支度・帰宅後など）をタブレットで確認し、完了チェックできる Web アプリです。家族の予定や行事は Google スプレッドシートと連携して共有できます。
 
@@ -111,6 +111,26 @@ npm run dev
 1. リポジトリを Vercel に接続する。
 2. このフォルダだけが Git のルートなら **Root Directory は `.` のまま**。リポジトリのルートが親フォルダのときは **Root Directory に `routine-app`** を指定する。
 3. 環境変数に `GAS_API_URL` と `GAS_SECRET` を登録する（デモなら `NEXT_PUBLIC_MODE=demo` のみでも可）。
+
+### デモ用と実運用で Vercel プロジェクトを分ける場合
+
+同じ GitHub リポジトリから **Vercel のプロジェクトを 2 つ**作り、環境変数だけ変えます（コードは共通のまま）。
+
+| 用途 | 環境変数の例 |
+|------|----------------|
+| **デモ** | `NEXT_PUBLIC_MODE=demo`（GAS は未設定でも可） |
+| **実運用** | `NEXT_PUBLIC_MODE` を**設定しない**（または `demo` 以外）。`GAS_API_URL` / `GAS_SECRET` を設定 |
+
+**アプリ名**は **FamilyRoutine** です（タブ名・PWA・サイドバー表示）。
+
+**アプリアイコン**
+
+- **デモ**（`NEXT_PUBLIC_MODE=demo`）: 生成画像（「D」「Demo」）。`public/branding/` は使いません。
+- **実運用**: `public/branding/icon.png` をマスターに **`npm run branding:icons`** で各サイズを生成するか、手で [`public/branding/README.md`](./public/branding/README.md) のファイル名どおりに置きます。
+
+プレースホルダの見た目を変える場合のみ `src/app/icon.tsx` と `src/app/apple-icon.tsx` を編集してください。
+
+**PWA（ホーム画面に追加・スタンドアローン表示）**は **実運用デプロイのみ** 向けです。`manifest.ts` でデモは `display: "browser"`（通常サイト）、実運用は `display: "standalone"` と `icons` を付与しています。実運用の `layout.tsx` では `appleWebApp.capable` も有効にしています（デモ URL では付けません）。オフライン対応の Service Worker は入れていません。
 
 ## ライセンス
 
