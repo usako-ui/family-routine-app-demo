@@ -1,7 +1,10 @@
 "use client"
 
 import { useState, useEffect, useMemo, useRef, useCallback } from "react"
-import { Sun, Moon, RotateCcw, Plus, Loader2, List, X } from "lucide-react"
+import { Sun, Moon, RotateCcw, Plus, Loader2, List, X, StickyNote } from "lucide-react"
+import { MemoPanel } from "@/components/MemoPanel"
+import { StampModal } from "@/components/StampModal"
+import { StampBoard, type CategoryStampStatus } from "@/components/StampBoard"
 import { Routine, HistoryEntry, Member, MemberTime, Category } from "@/types/routine"
 import { Sidebar } from "@/components/Sidebar"
 import { PageHeader } from "@/components/PageHeader"
@@ -64,10 +67,22 @@ export default function HomePage() {
   const [quickCategory, setQuickCategory] = useState<Category>("朝")
   const [quickTaskName, setQuickTaskName] = useState("")
   const [quickTaskTime, setQuickTaskTime] = useState("")
+  const [memoOpen, setMemoOpen] = useState(false)
+  const [stampModal, setStampModal] = useState<{
+    open: boolean
+    category: Category
+  }>({ open: false, category: "朝" })
+  const [prevCompletedByCategory, setPrevCompletedByCategory] = useState<
+    Record<Category, number>
+  >({ 朝: 0, 帰宅後: 0, その他: 0 })
+  const [stampRefreshKey, setStampRefreshKey] = useState(0)
+  const stampMemberKeyRef = useRef("")
   /** シート同期済みの「メンバーID|日付」 */
   const historySyncedFor = useRef<string>("")
   /** ユーザーが時間帯タブを手動選択したら、自動の初期タブ選定で上書きしない */
   const categoryManuallySelectedRef = useRef(false)
+  /** bootstrap で個別目安時刻まで取得済みのメンバー（初回の二重取得を防ぐ） */
+  const memberTimesBootstrappedRef = useRef<string | null>(null)
 
   // シート・GAS は日付文字列で突き合わせるため、UTC の toISOString は使わない
   const today = formatYmdJapan()
@@ -107,6 +122,9 @@ export default function HomePage() {
         setMembers(memberData)
         setActiveMemberId(defaultMemberId)
         setCompletedMap(newMap)
+        const bootTimes = Array.isArray(payload.memberTimes) ? payload.memberTimes : []
+        setMemberTimes(bootTimes)
+        memberTimesBootstrappedRef.current = defaultMemberId || null
         historySyncedFor.current = `${defaultMemberId}|${today}`
       } catch {
         if (!ac.signal.aborted) {
@@ -114,6 +132,8 @@ export default function HomePage() {
           setMembers([])
           setActiveMemberId("")
           setCompletedMap({})
+          setMemberTimes([])
+          memberTimesBootstrappedRef.current = null
           historySyncedFor.current = ""
         }
       } finally {
@@ -155,6 +175,10 @@ export default function HomePage() {
   useEffect(() => {
     if (!activeMemberId) {
       setMemberTimes([])
+      return
+    }
+    if (memberTimesBootstrappedRef.current === activeMemberId) {
+      memberTimesBootstrappedRef.current = null
       return
     }
     const ac = new AbortController()
@@ -241,6 +265,70 @@ export default function HomePage() {
 
   const activeRoutines = routinesByCategory[activeCategory]
   const completedCount    = activeRoutines.filter((r) => completedMap[`${activeMemberId}-${r.id}`]).length
+
+  const completedCountByCategory = useMemo(() => {
+    const counts = { 朝: 0, 帰宅後: 0, その他: 0 } as Record<Category, number>
+    if (!activeMemberId) return counts
+    for (const cat of ROUTINE_CATEGORIES) {
+      counts[cat] = routinesByCategory[cat].filter(
+        (r) => completedMap[`${activeMemberId}-${r.id}`]
+      ).length
+    }
+    return counts
+  }, [activeMemberId, routinesByCategory, completedMap])
+
+  const stampCategories = useMemo((): CategoryStampStatus[] => {
+    if (!activeMemberId) return []
+    return ROUTINE_CATEGORIES.filter(
+      (cat) => routinesByCategory[cat].length > 0
+    ).map((cat) => {
+      const total = routinesByCategory[cat].length
+      const completed = completedCountByCategory[cat]
+      return { category: cat, done: total > 0 && completed === total }
+    })
+  }, [activeMemberId, routinesByCategory, completedCountByCategory])
+
+  const stampBoardNode =
+    stampCategories.length > 0 ? (
+      <StampBoard
+        memberId={activeMemberId}
+        date={today}
+        refreshKey={stampRefreshKey}
+        categories={stampCategories}
+      />
+    ) : null
+
+  useEffect(() => {
+    if (loading || !activeMemberId) return
+    const key = `${activeMemberId}|${today}`
+    if (stampMemberKeyRef.current !== key) {
+      stampMemberKeyRef.current = key
+      setPrevCompletedByCategory(completedCountByCategory)
+      return
+    }
+
+    for (const cat of ROUTINE_CATEGORIES) {
+      const total = routinesByCategory[cat].length
+      if (total === 0) continue
+      const completed = completedCountByCategory[cat]
+      if (
+        completed === total &&
+        prevCompletedByCategory[cat] < total
+      ) {
+        setStampModal({ open: true, category: cat })
+        break
+      }
+    }
+    setPrevCompletedByCategory(completedCountByCategory)
+  }, [
+    loading,
+    activeMemberId,
+    today,
+    completedCountByCategory,
+    routinesByCategory,
+    prevCompletedByCategory,
+  ])
+
 
   const openAddModal = useCallback(() => {
     setQuickCategory(activeCategory)
@@ -330,6 +418,7 @@ export default function HomePage() {
             onToggle={handleToggle}
             onReset={handleReset}
             loading={loading}
+            stampBoard={stampBoardNode}
           />
         ) : (
           <>
@@ -340,6 +429,14 @@ export default function HomePage() {
               right={
                 <div className="flex items-center gap-3">
                   <CircleProgress completed={completedCount} total={activeRoutines.length} />
+                  <button
+                    type="button"
+                    onClick={() => setMemoOpen(true)}
+                    className="flex items-center gap-1 text-sm text-gray-400 transition-colors hover:text-indigo-500"
+                  >
+                    <StickyNote size={14} />
+                    メモ
+                  </button>
                   <button
                     type="button"
                     onClick={handleReset}
@@ -374,6 +471,8 @@ export default function HomePage() {
                 ))}
               </div>
             )}
+
+            {stampBoardNode}
 
             {/* 時間帯タブ */}
             <div className="flex gap-2 px-6 pt-4 pb-2 bg-white border-b border-gray-100 shrink-0 overflow-x-auto">
@@ -553,6 +652,29 @@ export default function HomePage() {
         <Plus className="h-6 w-6 text-white" />
       </button>
       )}
+
+      {!isAdultViewer && (
+        <MemoPanel
+          targetType="today"
+          targetId={activeMemberId}
+          date={today}
+          isOpen={memoOpen}
+          onClose={() => setMemoOpen(false)}
+        />
+      )}
+
+      <StampModal
+        isOpen={stampModal.open}
+        category={stampModal.category}
+        memberId={activeMemberId}
+        memberName={activeMember?.name ?? ""}
+        date={today}
+        onSaved={() => setStampRefreshKey((k) => k + 1)}
+        onClose={() => {
+          setStampModal((prev) => ({ ...prev, open: false }))
+          setStampRefreshKey((k) => k + 1)
+        }}
+      />
     </div>
   )
 }

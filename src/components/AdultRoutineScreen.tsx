@@ -1,5 +1,6 @@
 "use client"
 
+import type { ReactNode } from "react"
 import { Sun, Moon, RotateCcw, Loader2, List } from "lucide-react"
 import { Routine, Member, Category } from "@/types/routine"
 import { RoutineCard } from "@/components/RoutineCard"
@@ -20,6 +21,8 @@ type Props = {
   onToggle: (id: string) => void
   onReset: () => void
   loading: boolean
+  /** ご褒美スタンプ（登録カテゴリがあるときのみ） */
+  stampBoard?: ReactNode
 }
 
 /**
@@ -37,6 +40,7 @@ export function AdultRoutineScreen({
   onToggle,
   onReset,
   loading,
+  stampBoard,
 }: Props) {
   const activeRoutines = routinesByCategory[activeCategory]
   const activeMember = memberTabs.find((m) => m.id === activeMemberId)
@@ -94,6 +98,8 @@ export function AdultRoutineScreen({
           })}
         </div>
       )}
+
+      {stampBoard}
 
       <div className="flex gap-2 px-6 pt-4 pb-2 bg-white border-b border-gray-100 shrink-0 overflow-x-auto">
         {ROUTINE_CATEGORIES.map((cat) => {

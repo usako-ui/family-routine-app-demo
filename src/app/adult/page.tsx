@@ -2,9 +2,10 @@
 
 import { useState, useEffect, useMemo, useCallback } from "react"
 import { Loader2, Plus, X } from "lucide-react"
-import { Routine, Member, Category } from "@/types/routine"
+import { Routine, Member, Category, ScheduleEntry } from "@/types/routine"
 import { Sidebar } from "@/components/Sidebar"
 import { AdultRoutineScreen } from "@/components/AdultRoutineScreen"
+import { RightDashboard } from "@/components/RightDashboard"
 import { formatYmdJapan } from "@/lib/jstFormat"
 import { compareBySheetOrder, nextOrderInCategory, ROUTINE_CATEGORIES, ROUTINE_CATEGORY_LABEL } from "@/lib/routineOrder"
 import { routineVisibleForViewer } from "@/lib/routineVisibility"
@@ -13,6 +14,7 @@ import {
   fetchRoutines,
   fetchMembers,
   fetchHistory,
+  fetchSchedules,
   postHistory,
   postRoutine,
 } from "@/lib/apiClient"
@@ -36,6 +38,7 @@ export default function AdultTasksPage() {
   const [activeMemberId, setActiveMemberId] = useState<string>("")
   const [completedMap, setCompletedMap] = useState<Record<string, boolean>>({})
   const [loading, setLoading] = useState(true)
+  const [schedules, setSchedules] = useState<ScheduleEntry[]>([])
   const [addOpen, setAddOpen] = useState(false)
   const [addSaving, setAddSaving] = useState(false)
   const [addError, setAddError] = useState("")
@@ -52,10 +55,15 @@ export default function AdultTasksPage() {
 
   useEffect(() => {
     const init = async () => {
-      const [routineData, memberJson] = await Promise.all([fetchRoutines(), fetchMembers()])
+      const [routineData, memberJson, scheduleData] = await Promise.all([
+        fetchRoutines(),
+        fetchMembers(),
+        fetchSchedules(),
+      ])
       const memberData: Member[] = Array.isArray(memberJson) ? memberJson : []
       setRoutines(routineData)
       setMembers(memberData)
+      setSchedules(Array.isArray(scheduleData) ? scheduleData : [])
       const adults = [...memberData].filter((m) => m.role === "adult").sort((a, b) => a.order - b.order)
       setActiveMemberId(adults[0]?.id ?? "")
       setLoading(false)
@@ -199,7 +207,10 @@ export default function AdultTasksPage() {
         <Sidebar />
       </div>
 
-      <div className="flex-1 flex flex-col overflow-hidden bg-[#F8FAFC]">
+      <div className="flex-1 flex overflow-hidden bg-[#F8FAFC]">
+
+        {/* 左カラム: 既存コンテンツ */}
+        <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
         {loading ? (
           <div className="flex flex-1 items-center justify-center">
             <Loader2 className="animate-spin text-[#1F2A44]/40 w-8 h-8" />
@@ -326,6 +337,21 @@ export default function AdultTasksPage() {
             )}
           </>
         )}
+        </div>
+
+        {/* 右カラム: ダッシュボード（xl以上のみ） */}
+        {!loading && adultMembersSorted.length > 0 && (
+          <aside className="hidden xl:flex w-[320px] shrink-0 flex-col overflow-y-auto border-l border-gray-100 bg-[#F8FAFC] p-4">
+            <RightDashboard
+              routinesByCategory={routinesByCategory}
+              completedMap={completedMap}
+              activeMemberId={activeMemberId}
+              schedules={schedules}
+              today={today}
+            />
+          </aside>
+        )}
+
       </div>
 
       {!loading && adultMembersSorted.length > 0 && activeMemberId && (

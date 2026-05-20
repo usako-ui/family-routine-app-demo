@@ -9,6 +9,7 @@ import type {
   ScheduleEntry,
   EventEntry,
   ScheduleHiddenEntry,
+  ScheduleOverrideEntry,
   Category,
   RoutineAudience,
 } from "@/types/routine"
@@ -321,6 +322,62 @@ export function addDemoScheduleHidden(input: { date: string; scheduleId: string 
 
 export function deleteDemoScheduleHiddenById(id: string): void {
   writeAllScheduleHidden(readAllScheduleHidden().filter((h) => h.id !== id))
+}
+
+// --- 週間予定の例外（その日だけ） ---
+const KEYS_OVERRIDE = "demo_schedule_override" as const
+
+function readAllScheduleOverrides(): ScheduleOverrideEntry[] {
+  if (typeof window === "undefined") return []
+  const raw = localStorage.getItem(KEYS_OVERRIDE)
+  return raw ? (JSON.parse(raw) as ScheduleOverrideEntry[]) : []
+}
+
+function writeAllScheduleOverrides(list: ScheduleOverrideEntry[]): void {
+  if (typeof window === "undefined") return
+  localStorage.setItem(KEYS_OVERRIDE, JSON.stringify(list))
+}
+
+export function getDemoScheduleOverridesForMonth(
+  month: string
+): ScheduleOverrideEntry[] {
+  return readAllScheduleOverrides().filter((o) => o.date.startsWith(month))
+}
+
+export function upsertDemoScheduleOverride(input: {
+  date: string
+  scheduleId: string
+  cancelled: boolean
+  startTime?: string
+  endTime?: string
+}): { id: string } {
+  const all = readAllScheduleOverrides()
+  const idx = all.findIndex(
+    (o) => o.date === input.date && o.scheduleId === input.scheduleId
+  )
+  const startTime = input.startTime?.trim() ?? ""
+  const endTime = input.endTime?.trim() ?? ""
+  if (!input.cancelled && !startTime && !endTime) {
+    if (idx >= 0) all.splice(idx, 1)
+    writeAllScheduleOverrides(all)
+    return { id: "" }
+  }
+  const row: ScheduleOverrideEntry = {
+    id: idx >= 0 ? all[idx].id : `Ov-${Date.now().toString(36)}`,
+    date: input.date,
+    scheduleId: input.scheduleId,
+    cancelled: input.cancelled,
+    startTime,
+    endTime,
+  }
+  if (idx >= 0) all[idx] = row
+  else all.push(row)
+  writeAllScheduleOverrides(all)
+  return { id: row.id }
+}
+
+export function deleteDemoScheduleOverrideById(id: string): void {
+  writeAllScheduleOverrides(readAllScheduleOverrides().filter((o) => o.id !== id))
 }
 
 // --- 週間予定 ---

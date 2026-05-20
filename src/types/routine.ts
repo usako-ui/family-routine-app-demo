@@ -41,6 +41,31 @@ export type MemberTime = {
   estimatedTime: string
 }
 
+export type MemoEntry = {
+  id: string
+  targetType: "today" | "schedule" | "event"
+  targetId: string
+  date: string      // "YYYY-MM-DD"
+  content: string
+  attachmentId?: string
+  attachmentName?: string
+}
+
+export type StampEntry = {
+  date: string
+  memberId: string
+  category: Category
+  iconName: string
+  color: string
+}
+
+export type AttachmentInfo = {
+  fileId: string
+  url: string
+  name: string
+  mimeType: string
+}
+
 export type EventEntry = {
   id: string
   date: string   // "YYYY-MM-DD"
@@ -50,6 +75,8 @@ export type EventEntry = {
   person: string // member.id または ""
   /** 開始時刻（任意）例 "09:00"・未設定は "" */
   startTime?: string
+  attachmentId?: string
+  attachmentName?: string
 }
 
 export type ScheduleEntry = {
@@ -62,6 +89,8 @@ export type ScheduleEntry = {
   endTime: string    // "17:00" 任意・なければ""
   memo: string
   person: string // member.id または "" (全員)
+  attachmentId?: string
+  attachmentName?: string
 }
 
 /** 月カレンダー上で「その日だけ」週間予定を非表示にする行（スプレッドシート「週間予定の非表示」） */
@@ -69,4 +98,14 @@ export type ScheduleHiddenEntry = {
   id: string
   date: string       // "YYYY-MM-DD"
   scheduleId: string // 週間予定の ID
+}
+
+/** 毎週予定の「その日だけ」の時間変更・休み（スプレッドシート「週間予定の例外」） */
+export type ScheduleOverrideEntry = {
+  id: string
+  date: string
+  scheduleId: string
+  cancelled: boolean
+  startTime: string
+  endTime: string
 }

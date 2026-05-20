@@ -1,9 +1,14 @@
 import { NextRequest } from "next/server"
 import { gasGet } from "@/lib/gas"
 import { formatYmdJapan } from "@/lib/jstFormat"
-import type { HistoryEntry, Member, Routine } from "@/types/routine"
+import type {
+  HistoryEntry,
+  Member,
+  MemberTime,
+  Routine,
+} from "@/types/routine"
 
-// 初回ホーム用: ルーティン・メンバー・既定メンバーの履歴をサーバー側でまとめて取得（ブラウザ往復を削減）
+// 初回ホーム用: GAS を1回だけ呼び、ルーティン・メンバー・履歴・個別時間をまとめて返す
 
 function normalizeMembers(raw: unknown): Member[] {
   if (!Array.isArray(raw)) return []
@@ -19,31 +24,30 @@ function normalizeMembers(raw: unknown): Member[] {
   })
 }
 
+type HomeBootstrapGas = {
+  routines?: Routine[]
+  members?: unknown
+  history?: HistoryEntry[]
+  defaultMemberId?: string
+  memberTimes?: MemberTime[]
+}
+
 export async function GET(request: NextRequest) {
   const date = request.nextUrl.searchParams.get("date")?.trim() || formatYmdJapan()
 
-  const [routinesRaw, membersRaw] = await Promise.all([
-    gasGet("getRoutines") as Promise<unknown>,
-    gasGet("getMembers") as Promise<unknown>,
-  ])
+  const raw = (await gasGet("getHomeBootstrap", { date })) as HomeBootstrapGas
 
-  const routines = (Array.isArray(routinesRaw) ? routinesRaw : []) as Routine[]
-  const members  = normalizeMembers(membersRaw)
-
-  const sorted = [...members].sort((a, b) => a.order - b.order)
-  const firstChild = sorted.find((m) => m.role === "child")
-  const defaultMemberId = firstChild?.id ?? sorted[0]?.id ?? ""
-
-  let history: HistoryEntry[] = []
-  if (defaultMemberId) {
-    const h = await gasGet("getHistory", { date, memberId: defaultMemberId })
-    history = Array.isArray(h) ? (h as HistoryEntry[]) : []
-  }
+  const routines = Array.isArray(raw.routines) ? raw.routines : []
+  const members = normalizeMembers(raw.members).sort((a, b) => a.order - b.order)
+  const history = Array.isArray(raw.history) ? raw.history : []
+  const defaultMemberId = String(raw.defaultMemberId ?? "")
+  const memberTimes = Array.isArray(raw.memberTimes) ? raw.memberTimes : []
 
   return Response.json({
     routines,
     members,
     history,
     defaultMemberId,
+    memberTimes,
   })
 }

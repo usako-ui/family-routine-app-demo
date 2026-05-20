@@ -1,5 +1,11 @@
-import { EventEntry, ScheduleEntry, ScheduleHiddenEntry } from "@/types/routine"
+import {
+  EventEntry,
+  ScheduleEntry,
+  ScheduleHiddenEntry,
+  ScheduleOverrideEntry,
+} from "@/types/routine"
 import { formatYmdJapan, formatWeekdayKanjiJapan, toCalendarYmd } from "@/lib/jstFormat"
+import { getEffectiveScheduleOnDate } from "@/lib/scheduleOverride"
 
 // 週間予定と月の行事を統合した型
 export type UnifiedEvent = {
@@ -72,20 +78,20 @@ export function getEventsForDate(
   date: Date,
   schedules: ScheduleEntry[],
   events: EventEntry[],
-  hiddenInstances: ScheduleHiddenEntry[] = []
+  hiddenInstances: ScheduleHiddenEntry[] = [],
+  overrides: ScheduleOverrideEntry[] = []
 ): UnifiedEvent[] {
   const ymd = formatYmdJapan(date)
   const dayLabel = formatWeekdayKanjiJapan(date)
-  const hiddenSet = new Set(
-    hiddenInstances.map((h) => `${h.scheduleId}|${h.date}`)
-  )
 
   const fromSchedules = schedules
-    .filter(s =>
-      !hiddenSet.has(`${s.id}|${ymd}`) &&
-      ((s.repeatType === "毎週" && s.dayOfWeek === dayLabel) ||
-        (s.repeatType === "単発" && toCalendarYmd(s.date) === ymd))
+    .filter(
+      (s) =>
+        (s.repeatType === "毎週" && s.dayOfWeek === dayLabel) ||
+        (s.repeatType === "単発" && toCalendarYmd(s.date) === ymd)
     )
+    .map((s) => getEffectiveScheduleOnDate(s, ymd, hiddenInstances, overrides))
+    .filter((s): s is ScheduleEntry => s !== null)
     .map(scheduleToUnified)
 
   const fromEvents = events
@@ -115,15 +121,17 @@ export function isEventEntryInWeek(e: EventEntry, weekDates: readonly Date[]): b
 export function isScheduleEntryInWeek(
   s: ScheduleEntry,
   weekDates: readonly Date[],
-  hiddenInstances: ScheduleHiddenEntry[]
+  hiddenInstances: ScheduleHiddenEntry[],
+  overrides: ScheduleOverrideEntry[] = []
 ): boolean {
-  const hiddenSet = new Set(hiddenInstances.map((h) => `${h.scheduleId}|${h.date}`))
   for (const date of weekDates) {
     const ymd = formatYmdJapan(date)
-    if (hiddenSet.has(`${s.id}|${ymd}`)) continue
     const dayLabel = formatWeekdayKanjiJapan(date)
-    if (s.repeatType === "毎週" && s.dayOfWeek === dayLabel) return true
-    if (s.repeatType === "単発" && toCalendarYmd(s.date) === ymd) return true
+    const matchesDay =
+      (s.repeatType === "毎週" && s.dayOfWeek === dayLabel) ||
+      (s.repeatType === "単発" && toCalendarYmd(s.date) === ymd)
+    if (!matchesDay) continue
+    if (getEffectiveScheduleOnDate(s, ymd, hiddenInstances, overrides)) return true
   }
   return false
 }

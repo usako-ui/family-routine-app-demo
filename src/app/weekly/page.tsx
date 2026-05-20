@@ -9,10 +9,28 @@ import {
   LayoutGrid,
   List,
   FileEdit,
+  StickyNote,
+  ChevronDown,
 } from "lucide-react"
-import { Member, ScheduleEntry, EventEntry, ScheduleHiddenEntry } from "@/types/routine"
+import { MemoPanel } from "@/components/MemoPanel"
+import { AttachmentButton } from "@/components/AttachmentButton"
+import { BucketMemoExpandedPanel } from "@/components/BucketMemoExpandedPanel"
+import { EntryExtrasSection } from "@/components/EntryExtrasSection"
+import { ScheduleDayOverridePanel } from "@/components/ScheduleDayOverridePanel"
+import {
+  Member,
+  ScheduleEntry,
+  EventEntry,
+  ScheduleHiddenEntry,
+  ScheduleOverrideEntry,
+  MemoEntry,
+} from "@/types/routine"
+import { AppToast } from "@/components/AppToast"
 import { Sidebar } from "@/components/Sidebar"
 import { PageHeader } from "@/components/PageHeader"
+import { useAppToast } from "@/hooks/useAppToast"
+import { parseApiErrorMessage } from "@/lib/apiFeedback"
+import { TOAST } from "@/lib/toastMessages"
 import {
   EVENT_TYPE_BAR,
   EVENT_TYPE_COLOR,
@@ -22,12 +40,18 @@ import {
   isEventEntryInWeek,
 } from "@/lib/calendarUtils"
 import { formatYmdJapan, formatYmJapan, toCalendarYmd } from "@/lib/jstFormat"
+import {
+  getScheduleMemoDate,
+  SCHEDULE_RECURRING_MEMO_DATE,
+} from "@/lib/scheduleMemoDate"
 import { MEMBER_CHIP_400, MEMBER_CHIP_600, MEMBER_TEXT_500 } from "@/lib/memberColors"
+import { getWeekKey, WEEK_MEMO_DATE } from "@/lib/weekUtils"
 import {
   fetchSchedules,
   fetchMembers,
   fetchEvents,
   fetchScheduleHiddensForMonth,
+  fetchScheduleOverridesForMonth,
   postSchedule,
   deleteSchedule,
   deleteEvent,
@@ -71,6 +95,13 @@ function getWeekDates(): Date[] {
 
 async function fetchScheduleHiddensForMonths(months: string[]): Promise<ScheduleHiddenEntry[]> {
   const arrs = await Promise.all(months.map((m) => fetchScheduleHiddensForMonth(m)))
+  return arrs.flat()
+}
+
+async function fetchScheduleOverridesForMonths(
+  months: string[]
+): Promise<ScheduleOverrideEntry[]> {
+  const arrs = await Promise.all(months.map((m) => fetchScheduleOverridesForMonth(m)))
   return arrs.flat()
 }
 
@@ -121,19 +152,152 @@ async function fetchEventsMergedForWeek(weekDates: readonly Date[]): Promise<Eve
 
 type MobilePanel = "week" | "form" | "supplementary"
 
+function WeekMemoArea({
+  weekKey,
+  memoDate,
+}: {
+  weekKey: string
+  memoDate: string
+}) {
+  const [content, setContent] = useState("")
+  const [attachmentId, setAttachmentId] = useState("")
+  const [attachmentName, setAttachmentName] = useState("")
+  const [saved, setSaved] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [isExpanded, setIsExpanded] = useState(false)
+
+  const hasContent = content.trim().length > 0 || Boolean(attachmentId)
+
+  useEffect(() => {
+    let cancelled = false
+    const load = async () => {
+      const res = await fetch(
+        `/api/memo?targetType=schedule&targetId=${encodeURIComponent(weekKey)}&date=${encodeURIComponent(memoDate)}`
+      )
+      const data = (await res.json()) as MemoEntry[]
+      if (!cancelled) {
+        const row = Array.isArray(data) ? data[0] : undefined
+        setContent(row?.content ?? "")
+        setAttachmentId(row?.attachmentId ?? "")
+        setAttachmentName(row?.attachmentName ?? "")
+        setLoading(false)
+      }
+    }
+    void load()
+    return () => {
+      cancelled = true
+    }
+  }, [weekKey, memoDate])
+
+  const handleSave = async () => {
+    await fetch("/api/memo", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        targetType: "schedule",
+        targetId: weekKey,
+        date: memoDate,
+        content,
+      }),
+    })
+    setSaved(true)
+    setTimeout(() => setSaved(false), 2000)
+  }
+
+  return (
+    <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden mt-4">
+      <button
+        type="button"
+        onClick={() => setIsExpanded((prev) => !prev)}
+        className="w-full flex items-center justify-between px-4 py-3 text-left hover:bg-gray-50 transition-colors"
+      >
+        <div className="flex items-center gap-2">
+          <StickyNote size={15} className="text-amber-400" />
+          <span className="text-sm font-medium text-[#1F2A44]">今週のメモ</span>
+          {hasContent && <span className="w-2 h-2 rounded-full bg-amber-400" />}
+        </div>
+        <ChevronDown
+          size={16}
+          className={`text-gray-400 transition-transform duration-200 ${
+            isExpanded ? "rotate-180" : ""
+          }`}
+        />
+      </button>
+
+      {isExpanded && (
+        <BucketMemoExpandedPanel
+          content={content}
+          onContentChange={setContent}
+          loading={loading}
+          saved={saved}
+          onSave={handleSave}
+          placeholder="今週の持ち物・連絡事項・備忘録など..."
+          footerLabel="予定に紐づかないメモ"
+          targetId={weekKey}
+          memoTargetType="schedule"
+          memoDate={memoDate}
+          attachmentId={attachmentId}
+          attachmentName={attachmentName}
+          onAttachmentUpdate={(fileId, fileName) => {
+            setAttachmentId(fileId)
+            setAttachmentName(fileName)
+          }}
+          onAttachmentDelete={() => {
+            setAttachmentId("")
+            setAttachmentName("")
+          }}
+          layout="weekly"
+        />
+      )}
+    </div>
+  )
+}
+
 export default function WeeklyPage() {
   const [schedules, setSchedules]       = useState<ScheduleEntry[]>([])
   const [events, setEvents]             = useState<EventEntry[]>([])
   const [members, setMembers]           = useState<Member[]>([])
   const [scheduleHiddens, setScheduleHiddens] = useState<ScheduleHiddenEntry[]>([])
+  const [scheduleOverrides, setScheduleOverrides] = useState<ScheduleOverrideEntry[]>([])
+  const [scheduleClickYmd, setScheduleClickYmd] = useState("")
   const [loading, setLoading]           = useState(true)
   const [selectedPerson, setSelectedPerson] = useState<string>("all")
   const [editingId, setEditingId]       = useState<string | null>(null)
   const [form, setForm]                 = useState<FormState>(emptyForm)
   const [mobilePanel, setMobilePanel]   = useState<MobilePanel>("week")
+  const [memoTarget, setMemoTarget] = useState<{
+    open: boolean
+    id: string
+    date: string
+  } | null>(null)
+  const { toast, showToast, dismissToast } = useAppToast()
 
   const weekDates = useMemo(() => getWeekDates(), [])
   const todayYmd  = formatYmdJapan()
+  const today = todayYmd
+  const weekKey = getWeekKey(new Date())
+
+  const editingSchedule = useMemo(
+    () => (editingId ? schedules.find((s) => s.id === editingId) : undefined),
+    [editingId, schedules]
+  )
+
+  const scheduleMemoDate = useMemo(() => {
+    if (editingSchedule) return getScheduleMemoDate(editingSchedule)
+    if (form.repeatType === "単発" && form.date.trim() !== "") {
+      return toCalendarYmd(form.date)
+    }
+    return SCHEDULE_RECURRING_MEMO_DATE
+  }, [editingSchedule, form.repeatType, form.date])
+
+  useEffect(() => {
+    const refreshSchedules = () => {
+      if (document.visibilityState !== "visible") return
+      void fetchSchedules().then(setSchedules)
+    }
+    document.addEventListener("visibilitychange", refreshSchedules)
+    return () => document.removeEventListener("visibilitychange", refreshSchedules)
+  }, [])
 
   useEffect(() => {
     const load = async () => {
@@ -144,14 +308,23 @@ export default function WeeklyPage() {
         fetchMembers(),
         ...eventMonths.map((m) => fetchEvents(m)),
         ...hiddenMonths.map((m) => fetchScheduleHiddensForMonth(m)),
+        ...hiddenMonths.map((m) => fetchScheduleOverridesForMonth(m)),
       ])
       const eventMonthCount = eventMonths.length
+      const hiddenMonthCount = hiddenMonths.length
       const eventArrays = rest.slice(0, eventMonthCount) as EventEntry[][]
-      const hiddenArrays = rest.slice(eventMonthCount) as ScheduleHiddenEntry[][]
+      const hiddenArrays = rest.slice(
+        eventMonthCount,
+        eventMonthCount + hiddenMonthCount
+      ) as ScheduleHiddenEntry[][]
+      const overrideArrays = rest.slice(
+        eventMonthCount + hiddenMonthCount
+      ) as ScheduleOverrideEntry[][]
       setSchedules(scheduleData)
       setMembers(memberData)
       setEvents(mergeEventFetchResults(eventArrays))
       setScheduleHiddens(hiddenArrays.flat())
+      setScheduleOverrides(overrideArrays.flat())
       setLoading(false)
     }
     load()
@@ -170,6 +343,24 @@ export default function WeeklyPage() {
   const filteredScheduleHiddens = scheduleHiddens.filter((h) =>
     visibleScheduleIdSet.has(h.scheduleId)
   )
+  const filteredScheduleOverrides = scheduleOverrides.filter((o) =>
+    visibleScheduleIdSet.has(o.scheduleId)
+  )
+
+  const hiddenMonthsKey = useMemo(
+    () => [...new Set(weekDates.map((d) => formatYmJapan(d)))].sort().join(","),
+    [weekDates]
+  )
+
+  const reloadScheduleExtras = useCallback(async () => {
+    const months = hiddenMonthsKey.split(",").filter(Boolean)
+    const [hids, ovs] = await Promise.all([
+      fetchScheduleHiddensForMonths(months),
+      fetchScheduleOverridesForMonths(months),
+    ])
+    setScheduleHiddens(hids)
+    setScheduleOverrides(ovs)
+  }, [hiddenMonthsKey])
   const filteredEvents = selectedPerson === "all"
     ? events
     : events.filter(
@@ -182,7 +373,13 @@ export default function WeeklyPage() {
   const supplementarySchedules = useMemo(
     () =>
       filteredSchedules.filter(
-        (s) => !isScheduleEntryInWeek(s, weekDates, filteredScheduleHiddens)
+        (s) =>
+          !isScheduleEntryInWeek(
+            s,
+            weekDates,
+            filteredScheduleHiddens,
+            filteredScheduleOverrides
+          )
       ),
     [filteredSchedules, weekDates, filteredScheduleHiddens]
   )
@@ -223,37 +420,71 @@ export default function WeeklyPage() {
   // 登録または更新
   const handleSubmit = async () => {
     if (!form.taskName.trim()) return
-    if (editingId) {
-      await postSchedule({ action: "updateSchedule", id: editingId, ...form })
-    } else {
-      await postSchedule({ action: "addSchedule", ...form })
+    const isUpdate = Boolean(editingId)
+    try {
+      const res = isUpdate
+        ? await postSchedule({ action: "updateSchedule", id: editingId, ...form })
+        : await postSchedule({ action: "addSchedule", ...form })
+      if (!res.ok) {
+        showToast(
+          await parseApiErrorMessage(
+            res,
+            isUpdate ? TOAST.updateFailed : TOAST.registerFailed
+          ),
+          "error"
+        )
+        return
+      }
+      setSchedules(await fetchSchedules())
+      setEvents(await fetchEventsMergedForWeek(weekDates))
+      await reloadScheduleExtras()
+      setEditingId(null)
+      setScheduleClickYmd("")
+      setForm(emptyForm)
+      setMobilePanel("week")
+      showToast(isUpdate ? TOAST.scheduleUpdated : TOAST.scheduleRegistered)
+    } catch {
+      showToast(isUpdate ? TOAST.updateFailed : TOAST.registerFailed, "error")
     }
-    setSchedules(await fetchSchedules())
-    setEvents(await fetchEventsMergedForWeek(weekDates))
-    const hiddenMonths = [...new Set(weekDates.map((d) => formatYmJapan(d)))]
-    setScheduleHiddens(await fetchScheduleHiddensForMonths(hiddenMonths))
-    setEditingId(null)
-    setForm(emptyForm)
-    setMobilePanel("week")
   }
 
   // 削除
   const handleDelete = async (id: string) => {
-    await deleteSchedule(id)
-    setSchedules(await fetchSchedules())
-    const hiddenMonths = [...new Set(weekDates.map((d) => formatYmJapan(d)))]
-    setScheduleHiddens(await fetchScheduleHiddensForMonths(hiddenMonths))
+    try {
+      const res = await deleteSchedule(id)
+      if (!res.ok) {
+        showToast(await parseApiErrorMessage(res, TOAST.deleteFailed), "error")
+        return
+      }
+      setSchedules(await fetchSchedules())
+      await reloadScheduleExtras()
+      showToast(TOAST.scheduleDeleted)
+    } catch {
+      showToast(TOAST.deleteFailed, "error")
+    }
   }
 
   // 月の行事を削除（週間画面の補助一覧から）
   const handleDeleteEvent = async (id: string) => {
-    await deleteEvent(id)
-    setEvents(await fetchEventsMergedForWeek(weekDates))
+    try {
+      const res = await deleteEvent(id)
+      if (!res.ok) {
+        showToast(await parseApiErrorMessage(res, TOAST.deleteFailed), "error")
+        return
+      }
+      setEvents(await fetchEventsMergedForWeek(weekDates))
+      showToast(TOAST.eventDeleted)
+    } catch {
+      showToast(TOAST.deleteFailed, "error")
+    }
   }
 
   // 編集開始
-  const handleEdit = (entry: ScheduleEntry) => {
+  const handleEdit = (entry: ScheduleEntry, cellYmd?: string) => {
     setEditingId(entry.id)
+    setScheduleClickYmd(
+      entry.repeatType === "毎週" && cellYmd ? cellYmd : ""
+    )
     setForm({
       repeatType: entry.repeatType,
       dayOfWeek:  entry.dayOfWeek,
@@ -360,7 +591,13 @@ export default function WeeklyPage() {
                     const isPastDay = ymd < todayYmd
                     const isSat     = i === 5
                     const isSun     = i === 6
-                    const items     = getEventsForDate(date, filteredSchedules, filteredEvents, filteredScheduleHiddens)
+                    const items     = getEventsForDate(
+                      date,
+                      filteredSchedules,
+                      filteredEvents,
+                      filteredScheduleHiddens,
+                      filteredScheduleOverrides
+                    )
                     const pastCardCls = isPastDay ? "opacity-55 grayscale" : ""
 
                     return (
@@ -389,7 +626,9 @@ export default function WeeklyPage() {
                             return (
                               <div
                                 key={item.id}
-                                onClick={() => entry && handleEdit(entry)}
+                                onClick={() =>
+                                  entry && handleEdit(entry, formatYmdJapan(date))
+                                }
                                 className={`bg-white rounded-xl p-2 text-xs mb-1 shadow-sm cursor-pointer hover:shadow-md transition-shadow ${pastCardCls}`}
                               >
                                 <div className={`${barColor} h-1 rounded-full mb-1`} />
@@ -430,6 +669,12 @@ export default function WeeklyPage() {
                     )
                   })}
                 </div>
+              </div>
+
+              <div
+                className={`shrink-0 ${mobilePanel !== "week" ? "hidden lg:block" : ""}`}
+              >
+                <WeekMemoArea weekKey={weekKey} memoDate={WEEK_MEMO_DATE} />
               </div>
 
               {/* 今週グリッド外の週間予定・行事（補助・開閉でスクロール削減） */}
@@ -490,14 +735,62 @@ export default function WeeklyPage() {
                                           </p>
                                         </div>
                                       </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => void handleDelete(entry.id)}
-                                        className="flex shrink-0 items-center justify-center rounded-lg px-2 text-gray-400 transition-colors hover:bg-red-50 hover:text-red-500"
-                                        aria-label="削除"
-                                      >
-                                        <Trash2 size={16} />
-                                      </button>
+                                      <div className="flex shrink-0 items-center gap-1 px-1">
+                                        <AttachmentButton
+                                          targetType="schedule"
+                                          targetId={entry.id}
+                                          attachmentId={entry.attachmentId}
+                                          attachmentName={entry.attachmentName}
+                                          onUpdate={(fileId, fileName) => {
+                                            setSchedules((prev) =>
+                                              prev.map((s) =>
+                                                s.id === entry.id
+                                                  ? {
+                                                      ...s,
+                                                      attachmentId: fileId,
+                                                      attachmentName: fileName,
+                                                    }
+                                                  : s
+                                              )
+                                            )
+                                          }}
+                                          onDelete={() => {
+                                            setSchedules((prev) =>
+                                              prev.map((s) =>
+                                                s.id === entry.id
+                                                  ? {
+                                                      ...s,
+                                                      attachmentId: "",
+                                                      attachmentName: "",
+                                                    }
+                                                  : s
+                                              )
+                                            )
+                                          }}
+                                        />
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setMemoTarget({
+                                              open: true,
+                                              id: entry.id,
+                                              date: getScheduleMemoDate(entry),
+                                            })
+                                          }
+                                          className="text-gray-400 transition-colors hover:text-indigo-500"
+                                          aria-label="メモ"
+                                        >
+                                          <StickyNote size={14} />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleDelete(entry.id)}
+                                          className="flex items-center justify-center rounded-lg px-1 text-gray-400 transition-colors hover:bg-red-50 hover:text-red-500"
+                                          aria-label="削除"
+                                        >
+                                          <Trash2 size={16} />
+                                        </button>
+                                      </div>
                                     </div>
                                   </li>
                                 )
@@ -534,14 +827,62 @@ export default function WeeklyPage() {
                                           </p>
                                         </div>
                                       </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => void handleDelete(entry.id)}
-                                        className="flex shrink-0 items-center justify-center rounded-lg px-2 text-gray-400 transition-colors hover:bg-red-50 hover:text-red-500"
-                                        aria-label="削除"
-                                      >
-                                        <Trash2 size={16} />
-                                      </button>
+                                      <div className="flex shrink-0 items-center gap-1 px-1">
+                                        <AttachmentButton
+                                          targetType="schedule"
+                                          targetId={entry.id}
+                                          attachmentId={entry.attachmentId}
+                                          attachmentName={entry.attachmentName}
+                                          onUpdate={(fileId, fileName) => {
+                                            setSchedules((prev) =>
+                                              prev.map((s) =>
+                                                s.id === entry.id
+                                                  ? {
+                                                      ...s,
+                                                      attachmentId: fileId,
+                                                      attachmentName: fileName,
+                                                    }
+                                                  : s
+                                              )
+                                            )
+                                          }}
+                                          onDelete={() => {
+                                            setSchedules((prev) =>
+                                              prev.map((s) =>
+                                                s.id === entry.id
+                                                  ? {
+                                                      ...s,
+                                                      attachmentId: "",
+                                                      attachmentName: "",
+                                                    }
+                                                  : s
+                                              )
+                                            )
+                                          }}
+                                        />
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setMemoTarget({
+                                              open: true,
+                                              id: entry.id,
+                                              date: getScheduleMemoDate(entry),
+                                            })
+                                          }
+                                          className="text-gray-400 transition-colors hover:text-indigo-500"
+                                          aria-label="メモ"
+                                        >
+                                          <StickyNote size={14} />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleDelete(entry.id)}
+                                          className="flex items-center justify-center rounded-lg px-1 text-gray-400 transition-colors hover:bg-red-50 hover:text-red-500"
+                                          aria-label="削除"
+                                        >
+                                          <Trash2 size={16} />
+                                        </button>
+                                      </div>
                                     </div>
                                   </li>
                                 )
@@ -613,6 +954,65 @@ export default function WeeklyPage() {
                 <h2 className="mb-3 text-sm font-semibold text-gray-800">
                   {editingId ? "予定を編集" : "新しい予定を登録"}
                 </h2>
+                {editingId && (
+                  <EntryExtrasSection
+                    targetType="schedule"
+                    targetId={editingId}
+                    memoDate={scheduleMemoDate}
+                    attachmentId={
+                      schedules.find((s) => s.id === editingId)?.attachmentId
+                    }
+                    attachmentName={
+                      schedules.find((s) => s.id === editingId)?.attachmentName
+                    }
+                    sheetMemo={form.memo}
+                    editable
+                    onAttachmentUpdate={(fileId, fileName) => {
+                      setSchedules((prev) =>
+                        prev.map((s) =>
+                          s.id === editingId
+                            ? {
+                                ...s,
+                                attachmentId: fileId,
+                                attachmentName: fileName,
+                              }
+                            : s
+                        )
+                      )
+                    }}
+                    onAttachmentDelete={() => {
+                      setSchedules((prev) =>
+                        prev.map((s) =>
+                          s.id === editingId
+                            ? {
+                                ...s,
+                                attachmentId: "",
+                                attachmentName: "",
+                              }
+                            : s
+                        )
+                      )
+                    }}
+                    onMemoEdit={() =>
+                      setMemoTarget({
+                        open: true,
+                        id: editingId,
+                        date: scheduleMemoDate,
+                      })
+                    }
+                  />
+                )}
+                {editingId &&
+                  form.repeatType === "毎週" &&
+                  scheduleClickYmd &&
+                  editingSchedule && (
+                    <ScheduleDayOverridePanel
+                      schedule={editingSchedule}
+                      dateYmd={scheduleClickYmd}
+                      overrides={filteredScheduleOverrides}
+                      onSaved={() => void reloadScheduleExtras()}
+                    />
+                  )}
                 <div className="flex flex-col gap-3">
                   {/* 種別トグル */}
                   <div className="flex gap-2">
@@ -695,7 +1095,7 @@ export default function WeeklyPage() {
                     </div>
                   </div>
 
-                  {/* メモ */}
+                  {/* メモ（シート列・短文） */}
                   <input
                     type="text"
                     placeholder="メモ（任意）"
@@ -703,6 +1103,7 @@ export default function WeeklyPage() {
                     onChange={(e) => setForm({ ...form, memo: e.target.value })}
                     className="min-h-[44px] w-full rounded-xl border border-gray-200 px-3 py-2 text-sm text-gray-700 sm:min-h-0"
                   />
+
 
                   {/* ボタン */}
                   <div className="flex flex-wrap gap-2 pt-1">
@@ -716,7 +1117,11 @@ export default function WeeklyPage() {
                     {editingId && (
                       <button
                         type="button"
-                        onClick={() => { setEditingId(null); setForm(emptyForm) }}
+                        onClick={() => {
+                          setEditingId(null)
+                          setScheduleClickYmd("")
+                          setForm(emptyForm)
+                        }}
                         className="min-h-[44px] rounded-xl bg-gray-100 px-4 py-2 text-sm font-medium text-gray-600 transition-colors hover:bg-gray-200 sm:min-h-0"
                       >
                         キャンセル
@@ -730,6 +1135,22 @@ export default function WeeklyPage() {
           </div>
         </main>
       </div>
+
+      {memoTarget && (
+        <MemoPanel
+          targetType="schedule"
+          targetId={memoTarget.id}
+          date={memoTarget.date}
+          isOpen={memoTarget.open}
+          onClose={() => setMemoTarget(null)}
+        />
+      )}
+
+      <AppToast
+        message={toast?.message ?? null}
+        variant={toast?.variant ?? "success"}
+        onClose={dismissToast}
+      />
     </div>
   )
 }

@@ -6,6 +6,7 @@ import type {
   EventEntry,
   MemberTime,
   ScheduleHiddenEntry,
+  ScheduleOverrideEntry,
 } from "@/types/routine"
 import { toCalendarYmd } from "@/lib/jstFormat"
 
@@ -41,6 +42,8 @@ function normalizeScheduleEntry(s: ScheduleEntry): ScheduleEntry {
     endTime: s.endTime ?? "",
     memo: s.memo ?? "",
     person: String(s.person ?? "").trim(),
+    attachmentId: s.attachmentId ?? "",
+    attachmentName: s.attachmentName ?? "",
   }
 }
 
@@ -50,6 +53,7 @@ export type HomeBootstrapPayload = {
   members: Member[]
   history: HistoryEntry[]
   defaultMemberId: string
+  memberTimes?: MemberTime[]
 }
 
 export async function fetchHomeBootstrap(
@@ -57,7 +61,8 @@ export async function fetchHomeBootstrap(
   init?: RequestInit
 ): Promise<HomeBootstrapPayload> {
   if (isDemo) {
-    const { getDemoRoutines, getDemoMembers, getDemoHistory } = await import("@/lib/demoStorage")
+    const { getDemoRoutines, getDemoMembers, getDemoHistory, getDemoMemberTimes } =
+      await import("@/lib/demoStorage")
     const members = getDemoMembers()
     const routines = getDemoRoutines()
     const sorted = [...members].sort((a, b) => a.order - b.order)
@@ -72,6 +77,7 @@ export async function fetchHomeBootstrap(
       members,
       history,
       defaultMemberId,
+      memberTimes: defaultMemberId ? getDemoMemberTimes(defaultMemberId) : [],
     }
   }
   const res = await fetch(`/api/home-bootstrap?date=${encodeURIComponent(date)}`, init)
@@ -167,6 +173,20 @@ export async function fetchEvents(month: string): Promise<EventEntry[]> {
   return Array.isArray(data) ? (data as EventEntry[]) : []
 }
 
+export async function fetchScheduleOverridesForMonth(
+  month: string
+): Promise<ScheduleOverrideEntry[]> {
+  if (isDemo) {
+    const { getDemoScheduleOverridesForMonth } = await import("@/lib/demoStorage")
+    return getDemoScheduleOverridesForMonth(month)
+  }
+  const res = await fetch(
+    `/api/schedule-override?month=${encodeURIComponent(month)}`
+  )
+  const data: unknown = await res.json()
+  return Array.isArray(data) ? (data as ScheduleOverrideEntry[]) : []
+}
+
 export async function fetchScheduleHiddensForMonth(month: string): Promise<ScheduleHiddenEntry[]> {
   if (isDemo) {
     const { getDemoScheduleHiddenForMonth } = await import("@/lib/demoStorage")
@@ -183,21 +203,29 @@ export async function fetchEventsPageData(month: string): Promise<{
   scData: ScheduleEntry[]
   mbData: Member[]
   hidData: ScheduleHiddenEntry[]
+  ovrData: ScheduleOverrideEntry[]
 }> {
   if (isDemo) {
-    const { getDemoEvents, getDemoSchedules, getDemoMembers, getDemoScheduleHiddenForMonth } =
-      await import("@/lib/demoStorage")
+    const {
+      getDemoEvents,
+      getDemoSchedules,
+      getDemoMembers,
+      getDemoScheduleHiddenForMonth,
+      getDemoScheduleOverridesForMonth,
+    } = await import("@/lib/demoStorage")
     const evData = getDemoEvents(month).map(normalizeEventEntry)
     const scData = getDemoSchedules().map(normalizeScheduleEntry)
     const mbData = getDemoMembers()
     const hidData = getDemoScheduleHiddenForMonth(month)
-    return { evData, scData, mbData, hidData }
+    const ovrData = getDemoScheduleOverridesForMonth(month)
+    return { evData, scData, mbData, hidData, ovrData }
   }
-  const [evRes, scRes, mbRes, hidRes] = await Promise.all([
+  const [evRes, scRes, mbRes, hidRes, ovrRes] = await Promise.all([
     fetch(`/api/event?month=${encodeURIComponent(month)}`),
     fetch("/api/schedule"),
     fetch("/api/member"),
     fetch(`/api/schedule-hidden?month=${encodeURIComponent(month)}`),
+    fetch(`/api/schedule-override?month=${encodeURIComponent(month)}`),
   ])
   const evJson: unknown = await evRes.json()
   const evData: EventEntry[] = Array.isArray(evJson)
@@ -216,7 +244,9 @@ export async function fetchEventsPageData(month: string): Promise<{
     .sort((a, b) => a.order - b.order)
   const hidRaw: unknown = await hidRes.json()
   const hidData: ScheduleHiddenEntry[] = Array.isArray(hidRaw) ? hidRaw : []
-  return { evData, scData, mbData, hidData }
+  const ovrRaw: unknown = await ovrRes.json()
+  const ovrData: ScheduleOverrideEntry[] = Array.isArray(ovrRaw) ? ovrRaw : []
+  return { evData, scData, mbData, hidData, ovrData }
 }
 
 // --- メンバー API ---
@@ -491,6 +521,38 @@ export async function deleteScheduleHidden(id: string): Promise<Response> {
     return jsonResponse({ success: true })
   }
   return fetch("/api/schedule-hidden", {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id }),
+  })
+}
+
+export async function upsertScheduleOverride(body: {
+  date: string
+  scheduleId: string
+  cancelled: boolean
+  startTime?: string
+  endTime?: string
+}): Promise<Response> {
+  if (isDemo) {
+    const { upsertDemoScheduleOverride } = await import("@/lib/demoStorage")
+    upsertDemoScheduleOverride(body)
+    return jsonResponse({ success: true })
+  }
+  return fetch("/api/schedule-override", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  })
+}
+
+export async function deleteScheduleOverride(id: string): Promise<Response> {
+  if (isDemo) {
+    const { deleteDemoScheduleOverrideById } = await import("@/lib/demoStorage")
+    deleteDemoScheduleOverrideById(id)
+    return jsonResponse({ success: true })
+  }
+  return fetch("/api/schedule-override", {
     method: "DELETE",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ id }),

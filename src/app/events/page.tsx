@@ -1,17 +1,37 @@
 "use client"
 
-import { useState, useEffect, useCallback, type ReactNode } from "react"
-import { ChevronLeft, ChevronRight, Loader2, LayoutGrid, FileEdit } from "lucide-react"
-import { EventEntry, Member, ScheduleEntry, ScheduleHiddenEntry } from "@/types/routine"
+import { useState, useEffect, useCallback, useMemo, type ReactNode } from "react"
+import { ChevronLeft, ChevronRight, ChevronDown, Loader2, LayoutGrid, FileEdit, StickyNote } from "lucide-react"
+import { MemoPanel } from "@/components/MemoPanel"
+import { BucketMemoExpandedPanel } from "@/components/BucketMemoExpandedPanel"
+import { EntryExtrasSection } from "@/components/EntryExtrasSection"
+import { ScheduleDayOverridePanel } from "@/components/ScheduleDayOverridePanel"
+import {
+  EventEntry,
+  Member,
+  ScheduleEntry,
+  ScheduleHiddenEntry,
+  ScheduleOverrideEntry,
+  MemoEntry,
+} from "@/types/routine"
+import { AppToast } from "@/components/AppToast"
 import { Sidebar } from "@/components/Sidebar"
 import { PageHeader } from "@/components/PageHeader"
+import { useAppToast } from "@/hooks/useAppToast"
+import { parseApiErrorMessage } from "@/lib/apiFeedback"
+import { TOAST } from "@/lib/toastMessages"
 import {
   getEveryoneEventCellClasses,
   getEventsForDate,
   UnifiedEvent,
 } from "@/lib/calendarUtils"
 import { formatYmJapan, formatYmdJapan, toCalendarYmd } from "@/lib/jstFormat"
+import {
+  getScheduleMemoDate,
+  SCHEDULE_RECURRING_MEMO_DATE,
+} from "@/lib/scheduleMemoDate"
 import { getMemberCalendarCellClasses, MEMBER_CHIP_400, MEMBER_CHIP_600 } from "@/lib/memberColors"
+import { getMonthKey, MONTH_MEMO_DATE } from "@/lib/weekUtils"
 import {
   fetchEventsPageData,
   postEvent,
@@ -90,11 +110,122 @@ function readMonthQueryFromWindow(): string | null {
 
 type EventsMobilePanel = "calendar" | "form"
 
+function MonthMemoArea({
+  monthKey,
+  memoDate,
+  currentMonth,
+}: {
+  monthKey: string
+  memoDate: string
+  currentMonth: string
+}) {
+  const [content, setContent] = useState("")
+  const [attachmentId, setAttachmentId] = useState("")
+  const [attachmentName, setAttachmentName] = useState("")
+  const [saved, setSaved] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [isExpanded, setIsExpanded] = useState(false)
+
+  const hasContent = content.trim().length > 0 || Boolean(attachmentId)
+
+  useEffect(() => {
+    let cancelled = false
+    setLoading(true)
+    setContent("")
+    setAttachmentId("")
+    setAttachmentName("")
+    const load = async () => {
+      const res = await fetch(
+        `/api/memo?targetType=event&targetId=${encodeURIComponent(monthKey)}&date=${encodeURIComponent(memoDate)}`
+      )
+      const data = (await res.json()) as MemoEntry[]
+      if (!cancelled) {
+        const row = Array.isArray(data) ? data[0] : undefined
+        setContent(row?.content ?? "")
+        setAttachmentId(row?.attachmentId ?? "")
+        setAttachmentName(row?.attachmentName ?? "")
+        setLoading(false)
+      }
+    }
+    void load()
+    return () => {
+      cancelled = true
+    }
+  }, [monthKey, memoDate])
+
+  const handleSave = async () => {
+    await fetch("/api/memo", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        targetType: "event",
+        targetId: monthKey,
+        date: memoDate,
+        content,
+      }),
+    })
+    setSaved(true)
+    setTimeout(() => setSaved(false), 2000)
+  }
+
+  const [y, m] = currentMonth.split("-")
+  const monthLabel = `${y}年${Number(m)}月`
+
+  return (
+    <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden mt-4 mb-4">
+      <button
+        type="button"
+        onClick={() => setIsExpanded((prev) => !prev)}
+        className="w-full flex items-center justify-between px-4 py-3 text-left hover:bg-gray-50 transition-colors"
+      >
+        <div className="flex items-center gap-2">
+          <StickyNote size={15} className="text-amber-400" />
+          <span className="text-sm font-medium text-[#1F2A44]">{monthLabel}のメモ</span>
+          {hasContent && <span className="w-2 h-2 rounded-full bg-amber-400" />}
+        </div>
+        <ChevronDown
+          size={16}
+          className={`text-gray-400 transition-transform duration-200 ${
+            isExpanded ? "rotate-180" : ""
+          }`}
+        />
+      </button>
+
+      {isExpanded && (
+        <BucketMemoExpandedPanel
+          content={content}
+          onContentChange={setContent}
+          loading={loading}
+          saved={saved}
+          onSave={handleSave}
+          placeholder="今月の持ち物・連絡事項・備忘録など..."
+          footerLabel="行事に紐づかないメモ"
+          targetId={monthKey}
+          memoTargetType="event"
+          memoDate={memoDate}
+          attachmentId={attachmentId}
+          attachmentName={attachmentName}
+          onAttachmentUpdate={(fileId, fileName) => {
+            setAttachmentId(fileId)
+            setAttachmentName(fileName)
+          }}
+          onAttachmentDelete={() => {
+            setAttachmentId("")
+            setAttachmentName("")
+          }}
+          layout="monthly"
+        />
+      )}
+    </div>
+  )
+}
+
 export default function EventsPage() {
   const [events, setEvents]       = useState<EventEntry[]>([])
   const [schedules, setSchedules] = useState<ScheduleEntry[]>([])
   const [members, setMembers]     = useState<Member[]>([])
   const [scheduleHiddens, setScheduleHiddens] = useState<ScheduleHiddenEntry[]>([])
+  const [scheduleOverrides, setScheduleOverrides] = useState<ScheduleOverrideEntry[]>([])
   const [loading, setLoading]     = useState(true)
   const [currentMonth, setCurrentMonth] = useState(formatYmJapan())
   // 週間予定から ?month= で遷移したときに表示月を合わせる（SSRと揃えるため初回のみ）
@@ -112,33 +243,82 @@ export default function EventsPage() {
   const [scheduleForm, setScheduleForm] = useState<ScheduleFormState>(emptyScheduleForm)
   const [selectedPerson, setSelectedPerson] = useState<string>("all")
   const [mobilePanel, setMobilePanel] = useState<EventsMobilePanel>("calendar")
+  const [memoTarget, setMemoTarget] = useState<{
+    open: boolean
+    id: string
+    date: string
+    targetType: "schedule" | "event"
+  } | null>(null)
+  const { toast, showToast, dismissToast } = useAppToast()
 
   const today = formatYmdJapan()
+  const monthKey = getMonthKey(currentMonth)
+
+  const editingEvent = useMemo(
+    () => (editingId ? events.find((e) => e.id === editingId) : undefined),
+    [editingId, events]
+  )
+
+  const editingSchedule = useMemo(
+    () =>
+      scheduleEditingId
+        ? schedules.find((s) => s.id === scheduleEditingId)
+        : undefined,
+    [scheduleEditingId, schedules]
+  )
+
+  const eventMemoDate = useMemo(() => {
+    if (editingEvent) return toCalendarYmd(editingEvent.date)
+    if ((form.date ?? "").trim() !== "") return toCalendarYmd(form.date)
+    return today
+  }, [editingEvent, form.date, today])
+
+  const scheduleMemoDate = useMemo(() => {
+    if (editingSchedule) return getScheduleMemoDate(editingSchedule)
+    if (
+      scheduleForm.repeatType === "単発" &&
+      (scheduleForm.date ?? "").trim() !== ""
+    ) {
+      return toCalendarYmd(scheduleForm.date)
+    }
+    return SCHEDULE_RECURRING_MEMO_DATE
+  }, [editingSchedule, scheduleForm.repeatType, scheduleForm.date])
 
   const reloadEventsData = useCallback(async () => {
     setLoading(true)
-    const { evData, scData, mbData, hidData } = await loadEventsPageData(currentMonth)
+    const { evData, scData, mbData, hidData, ovrData } = await loadEventsPageData(currentMonth)
     setEvents(evData)
     setSchedules(scData)
     setMembers(mbData.sort((a, b) => a.order - b.order))
     setScheduleHiddens(hidData)
+    setScheduleOverrides(ovrData)
     setLoading(false)
   }, [currentMonth])
 
   useEffect(() => {
     let cancelled = false
-    void loadEventsPageData(currentMonth).then(({ evData, scData, mbData, hidData }) => {
+    void loadEventsPageData(currentMonth).then(({ evData, scData, mbData, hidData, ovrData }) => {
       if (cancelled) return
       setEvents(evData)
       setSchedules(scData)
       setMembers(mbData.sort((a, b) => a.order - b.order))
       setScheduleHiddens(hidData)
+      setScheduleOverrides(ovrData)
       setLoading(false)
     })
     return () => {
       cancelled = true
     }
   }, [currentMonth])
+
+  useEffect(() => {
+    const refresh = () => {
+      if (document.visibilityState !== "visible") return
+      void reloadEventsData()
+    }
+    document.addEventListener("visibilitychange", refresh)
+    return () => document.removeEventListener("visibilitychange", refresh)
+  }, [reloadEventsData])
 
   // 登録
   const handleAdd = async () => {
@@ -153,15 +333,20 @@ export default function EventsPage() {
       memo: form.memo ?? "",
       person: String(form.person ?? "").trim(),
     }
-    const res = await postEvent(payload)
-    if (!res.ok) {
-      console.error("行事の登録に失敗しました", await res.text())
-      return
+    try {
+      const res = await postEvent(payload)
+      if (!res.ok) {
+        showToast(await parseApiErrorMessage(res, TOAST.registerFailed), "error")
+        return
+      }
+      await reloadEventsData()
+      setForm(emptyForm)
+      setFormMode("event")
+      setMobilePanel("calendar")
+      showToast(TOAST.registered)
+    } catch {
+      showToast(TOAST.registerFailed, "error")
     }
-    await reloadEventsData()
-    setForm(emptyForm)
-    setFormMode("event")
-    setMobilePanel("calendar")
   }
 
   // 更新
@@ -178,27 +363,41 @@ export default function EventsPage() {
       memo: form.memo ?? "",
       person: String(form.person ?? "").trim(),
     }
-    const res = await putEvent(payload)
-    if (!res.ok) {
-      console.error("行事の更新に失敗しました", await res.text())
-      return
+    try {
+      const res = await putEvent(payload)
+      if (!res.ok) {
+        showToast(await parseApiErrorMessage(res, TOAST.updateFailed), "error")
+        return
+      }
+      await reloadEventsData()
+      setEditingId(null)
+      setForm(emptyForm)
+      setFormMode("event")
+      setMobilePanel("calendar")
+      showToast(TOAST.updated)
+    } catch {
+      showToast(TOAST.updateFailed, "error")
     }
-    await reloadEventsData()
-    setEditingId(null)
-    setForm(emptyForm)
-    setFormMode("event")
-    setMobilePanel("calendar")
   }
 
   // 削除
   const handleDelete = async () => {
     if (!editingId) return
-    await deleteEvent(editingId)
-    await reloadEventsData()
-    setEditingId(null)
-    setForm(emptyForm)
-    setFormMode("event")
-    setMobilePanel("calendar")
+    try {
+      const res = await deleteEvent(editingId)
+      if (!res.ok) {
+        showToast(await parseApiErrorMessage(res, TOAST.deleteFailed), "error")
+        return
+      }
+      await reloadEventsData()
+      setEditingId(null)
+      setForm(emptyForm)
+      setFormMode("event")
+      setMobilePanel("calendar")
+      showToast(TOAST.deleted)
+    } catch {
+      showToast(TOAST.deleteFailed, "error")
+    }
   }
 
   const resetScheduleEditor = () => {
@@ -211,37 +410,80 @@ export default function EventsPage() {
   // 週間予定を更新（週間予定シートの1行を更新）
   const handleScheduleUpdate = async () => {
     if (!scheduleEditingId || !scheduleForm.taskName.trim()) return
-    await postSchedule({ action: "updateSchedule", id: scheduleEditingId, ...scheduleForm })
-    await reloadEventsData()
-    resetScheduleEditor()
-    setMobilePanel("calendar")
+    try {
+      const res = await postSchedule({
+        action: "updateSchedule",
+        id: scheduleEditingId,
+        ...scheduleForm,
+      })
+      if (!res.ok) {
+        showToast(await parseApiErrorMessage(res, TOAST.updateFailed), "error")
+        return
+      }
+      await reloadEventsData()
+      resetScheduleEditor()
+      setMobilePanel("calendar")
+      showToast(TOAST.scheduleUpdated)
+    } catch {
+      showToast(TOAST.updateFailed, "error")
+    }
   }
 
   // 週間予定を削除（毎週・単発ともに行ごと削除）
   const handleScheduleDeleteRow = async () => {
     if (!scheduleEditingId) return
     if (!window.confirm("この週間予定をすべて削除しますか？")) return
-    await deleteSchedule(scheduleEditingId)
-    await reloadEventsData()
-    resetScheduleEditor()
-    setMobilePanel("calendar")
+    try {
+      const res = await deleteSchedule(scheduleEditingId)
+      if (!res.ok) {
+        showToast(await parseApiErrorMessage(res, TOAST.deleteFailed), "error")
+        return
+      }
+      await reloadEventsData()
+      resetScheduleEditor()
+      setMobilePanel("calendar")
+      showToast(TOAST.scheduleDeleted)
+    } catch {
+      showToast(TOAST.deleteFailed, "error")
+    }
   }
 
   // この日だけ月カレンダーから非表示（祝日など）
   const handleScheduleHideThisDay = async () => {
     if (!scheduleEditingId || !scheduleClickYmd) return
-    await postScheduleHidden({ date: scheduleClickYmd, scheduleId: scheduleEditingId })
-    await reloadEventsData()
-    resetScheduleEditor()
-    setMobilePanel("calendar")
+    try {
+      const res = await postScheduleHidden({
+        date: scheduleClickYmd,
+        scheduleId: scheduleEditingId,
+      })
+      if (!res.ok) {
+        showToast(await parseApiErrorMessage(res, TOAST.hideFailed), "error")
+        return
+      }
+      await reloadEventsData()
+      resetScheduleEditor()
+      setMobilePanel("calendar")
+      showToast(TOAST.dayHidden)
+    } catch {
+      showToast(TOAST.hideFailed, "error")
+    }
   }
 
   // 非表示を解除
   const handleScheduleUnhideThisDay = async (hiddenRowId: string) => {
-    await deleteScheduleHidden(hiddenRowId)
-    await reloadEventsData()
-    resetScheduleEditor()
-    setMobilePanel("calendar")
+    try {
+      const res = await deleteScheduleHidden(hiddenRowId)
+      if (!res.ok) {
+        showToast(await parseApiErrorMessage(res, TOAST.unhideFailed), "error")
+        return
+      }
+      await reloadEventsData()
+      resetScheduleEditor()
+      setMobilePanel("calendar")
+      showToast(TOAST.dayShown)
+    } catch {
+      showToast(TOAST.unhideFailed, "error")
+    }
   }
 
   const scrollFormIntoView = useCallback(() => {
@@ -311,6 +553,9 @@ export default function EventsPage() {
   const visibleScheduleIdSet = new Set(filteredSchedules.map((s) => s.id))
   const filteredScheduleHiddens = scheduleHiddens.filter((h) =>
     visibleScheduleIdSet.has(h.scheduleId)
+  )
+  const filteredScheduleOverrides = scheduleOverrides.filter((o) =>
+    visibleScheduleIdSet.has(o.scheduleId)
   )
 
   const calDays = buildCalendarDays(currentMonth)
@@ -457,7 +702,13 @@ export default function EventsPage() {
                           const isCurMonth = d.getMonth() + 1 === curM && d.getFullYear() === curY
                           const isSun      = d.getDay() === 0
                           const isSat      = d.getDay() === 6
-                          const dayItems   = getEventsForDate(d, filteredSchedules, filteredEvents, filteredScheduleHiddens)
+                          const dayItems   = getEventsForDate(
+                            d,
+                            filteredSchedules,
+                            filteredEvents,
+                            filteredScheduleHiddens,
+                            filteredScheduleOverrides
+                          )
 
                           return (
                             <div
@@ -532,6 +783,12 @@ export default function EventsPage() {
                       </div>
                     </div>
                   </div>
+
+                  <MonthMemoArea
+                    monthKey={monthKey}
+                    memoDate={MONTH_MEMO_DATE}
+                    currentMonth={currentMonth}
+                  />
                 </div>
 
                 {/* 右：登録・編集フォーム */}
@@ -548,9 +805,67 @@ export default function EventsPage() {
                   </h2>
                   {formMode === "schedule" && scheduleEditingId ? (
                     <div className="flex flex-col gap-3">
+                      <EntryExtrasSection
+                        targetType="schedule"
+                        targetId={scheduleEditingId}
+                        memoDate={scheduleMemoDate}
+                        attachmentId={
+                          schedules.find((s) => s.id === scheduleEditingId)?.attachmentId
+                        }
+                        attachmentName={
+                          schedules.find((s) => s.id === scheduleEditingId)?.attachmentName
+                        }
+                        sheetMemo={scheduleForm.memo}
+                        editable
+                        onAttachmentUpdate={(fileId, fileName) => {
+                          setSchedules((prev) =>
+                            prev.map((s) =>
+                              s.id === scheduleEditingId
+                                ? {
+                                    ...s,
+                                    attachmentId: fileId,
+                                    attachmentName: fileName,
+                                  }
+                                : s
+                            )
+                          )
+                        }}
+                        onAttachmentDelete={() => {
+                          setSchedules((prev) =>
+                            prev.map((s) =>
+                              s.id === scheduleEditingId
+                                ? {
+                                    ...s,
+                                    attachmentId: "",
+                                    attachmentName: "",
+                                  }
+                                : s
+                            )
+                          )
+                        }}
+                        onMemoEdit={() =>
+                          setMemoTarget({
+                            open: true,
+                            id: scheduleEditingId,
+                            date: scheduleMemoDate,
+                            targetType: "schedule",
+                          })
+                        }
+                      />
                       <p className="text-xs text-gray-500">
-                        タップした日: {scheduleClickYmd}。内容を変えると毎週・単発の登録そのものが更新されます。
+                        タップした日: {scheduleClickYmd}。下の「毎週の基本設定」は全週共通、「この日だけの変更」はその日のみ有効です。
                       </p>
+                      {scheduleForm.repeatType === "毎週" &&
+                        scheduleClickYmd &&
+                        editingSchedule && (
+                          <ScheduleDayOverridePanel
+                            schedule={editingSchedule}
+                            dateYmd={scheduleClickYmd}
+                            overrides={filteredScheduleOverrides}
+                            onSaved={() => void reloadEventsData()}
+                          />
+                        )}
+                      <p className="text-xs font-medium text-gray-600">毎週の基本設定（全週共通）</p>
                       <div className="flex gap-2">
                         {(["毎週", "単発"] as const).map((type) => (
                           <button
@@ -637,15 +952,6 @@ export default function EventsPage() {
                         >
                           週間予定を更新
                         </button>
-                        {scheduleForm.repeatType === "毎週" && (
-                          <button
-                            type="button"
-                            onClick={handleScheduleHideThisDay}
-                            className="min-h-[44px] w-full rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-sm font-medium text-amber-900 transition-colors hover:bg-amber-100 sm:min-h-0"
-                          >
-                            この日だけカレンダーから非表示
-                          </button>
-                        )}
                         {hiddenRowForEditing && (
                           <button
                             type="button"
@@ -676,6 +982,55 @@ export default function EventsPage() {
                     </div>
                   ) : (
                   <div className="flex flex-col gap-3">
+                    {editingId && (
+                      <EntryExtrasSection
+                        targetType="event"
+                        targetId={editingId}
+                        memoDate={eventMemoDate}
+                        attachmentId={
+                          events.find((e) => e.id === editingId)?.attachmentId
+                        }
+                        attachmentName={
+                          events.find((e) => e.id === editingId)?.attachmentName
+                        }
+                        sheetMemo={form.memo}
+                        editable
+                        onAttachmentUpdate={(fileId, fileName) => {
+                          setEvents((prev) =>
+                            prev.map((e) =>
+                              e.id === editingId
+                                ? {
+                                    ...e,
+                                    attachmentId: fileId,
+                                    attachmentName: fileName,
+                                  }
+                                : e
+                            )
+                          )
+                        }}
+                        onAttachmentDelete={() => {
+                          setEvents((prev) =>
+                            prev.map((e) =>
+                              e.id === editingId
+                                ? {
+                                    ...e,
+                                    attachmentId: "",
+                                    attachmentName: "",
+                                  }
+                                : e
+                            )
+                          )
+                        }}
+                        onMemoEdit={() =>
+                          setMemoTarget({
+                            open: true,
+                            id: editingId,
+                            date: eventMemoDate,
+                            targetType: "event",
+                          })
+                        }
+                      />
+                    )}
                     <input
                       type="date"
                       value={form.date ?? ""}
@@ -779,6 +1134,22 @@ export default function EventsPage() {
           </div>
         </main>
       </div>
+
+      {memoTarget && (
+        <MemoPanel
+          targetType={memoTarget.targetType}
+          targetId={memoTarget.id}
+          date={memoTarget.date}
+          isOpen={memoTarget.open}
+          onClose={() => setMemoTarget(null)}
+        />
+      )}
+
+      <AppToast
+        message={toast?.message ?? null}
+        variant={toast?.variant ?? "success"}
+        onClose={dismissToast}
+      />
     </div>
   )
 }
